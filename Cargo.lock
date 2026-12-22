@@ -2047,7 +2047,7 @@ checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
 
 [[package]]
 name = "sni-router"
-version = "0.2.11"
+version = "0.2.12"
 dependencies = [
  "aes",
  "anyhow",
