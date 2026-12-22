@@ -24,6 +24,15 @@ jobs:
       run: sudo apt-get update
     - name: apt install
       run: sudo apt-get install protobuf-compiler libprotobuf-dev
+    - name: Enable kernel TLS for TCP integration tests
+      run: |
+        if ! grep -qw tls /proc/sys/net/ipv4/tcp_available_ulp; then
+          if ! sudo modprobe tls; then
+            sudo apt-get install -y "linux-modules-extra-$(uname -r)"
+            sudo modprobe tls
+          fi
+          grep -w tls /proc/sys/net/ipv4/tcp_available_ulp
+        fi
     - name: Build
       run: cargo build --verbose
     - name: Run tests
