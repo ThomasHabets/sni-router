@@ -278,9 +278,12 @@ fn load_backend_tls(
     if pb.cert_file.is_empty() != pb.key_file.is_empty() {
         bail!("backend TLS client authentication requires both cert_file and key_file");
     }
+    let builder = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()?;
     let builder = if pb.insecure {
-        #[allow(deprecated)]
-        rustls::ClientConfig::builder()
+        builder
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(YoloVerifier {}))
     } else {
@@ -288,8 +291,7 @@ fn load_backend_tls(
         let certs = rustls_native_certs::load_native_certs();
         roots.add_parsable_certificates(certs.certs);
 
-        #[allow(deprecated)]
-        rustls::ClientConfig::builder().with_root_certificates(roots)
+        builder.with_root_certificates(roots)
     };
     let mut cfg = if pb.cert_file.is_empty() {
         builder.with_no_client_auth()
@@ -318,20 +320,18 @@ fn load_tls(
     let certs = load_certs(&pb.cert_file)?;
     let key = load_private_key(&pb.key_file)?;
     Ok(Some(Arc::new({
-        #[allow(deprecated)]
-        let cfg = rustls::ServerConfig::builder_with_protocol_versions(&[
-            &rustls::version::TLS12,
-            &rustls::version::TLS13,
-        ]);
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let cfg = rustls::ServerConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(&[&rustls::version::TLS12, &rustls::version::TLS13])?;
         let mut cfg = if pb.mtls_ca.is_empty() {
             cfg.with_no_client_auth()
         } else {
             let client_roots = Arc::new(load_root_store(&pb.mtls_ca)?);
 
-            #[allow(deprecated)]
-            let verifier = rustls::server::WebPkiClientVerifier::builder(client_roots)
-                .build()
-                .context("build client cert verifier")?;
+            let verifier =
+                rustls::server::WebPkiClientVerifier::builder_with_provider(client_roots, provider)
+                    .build()
+                    .context("build client cert verifier")?;
 
             cfg.with_client_cert_verifier(verifier)
         }
@@ -1974,7 +1974,7 @@ mod tests {
 
     #[tokio::test]
     async fn proxy_backend_tls_authenticates_with_configured_client_certificate() -> Result<()> {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         for insecure in [false, true] {
             for version in [&rustls::version::TLS12, &rustls::version::TLS13] {
                 let options = test_backend_tls_options(insecure);
@@ -1984,12 +1984,14 @@ mod tests {
                     roots.add(cert.clone())?;
                 }
                 let roots = Arc::new(roots);
-                #[allow(deprecated)]
-                let verifier =
-                    rustls::server::WebPkiClientVerifier::builder(roots.clone()).build()?;
-                #[allow(deprecated)]
+                let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+                    roots.clone(),
+                    provider.clone(),
+                )
+                .build()?;
                 let mut server_config =
-                    rustls::ServerConfig::builder_with_protocol_versions(&[version])
+                    rustls::ServerConfig::builder_with_provider(provider.clone())
+                        .with_protocol_versions(&[version])?
                         .with_client_cert_verifier(verifier)
                         .with_single_cert(certs.clone(), load_private_key(&options.key_file)?)?;
                 server_config.send_tls13_tickets = 0;
@@ -2001,8 +2003,11 @@ mod tests {
                     // Trust the local test identity while retaining full
                     // certificate and hostname verification on the backend.
                     config.dangerous().set_certificate_verifier(
-                        #[allow(deprecated)]
-                        rustls::client::WebPkiServerVerifier::builder(roots).build()?,
+                        rustls::client::WebPkiServerVerifier::builder_with_provider(
+                            roots,
+                            provider.clone(),
+                        )
+                        .build()?,
                     );
                 }
                 let client_config = Arc::new(config);
@@ -2669,7 +2674,7 @@ handshake_timeout_ms: 1234
 
     #[tokio::test]
     async fn frontend_mtls_failure_logs_sni_for_matched_and_default_routes() -> Result<()> {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         // Keep two dispatchers registered: tracing's single-dispatcher
         // optimization otherwise caches callsites as disabled when another
         // test first reaches them without a thread-local subscriber.
@@ -2690,11 +2695,13 @@ handshake_timeout_ms: 1234
             for cert in &certs {
                 roots.add(cert.clone())?;
             }
-            #[allow(deprecated)]
-            let verifier =
-                rustls::server::WebPkiClientVerifier::builder(Arc::new(roots)).build()?;
-            #[allow(deprecated)]
-            let server_config = rustls::ServerConfig::builder()
+            let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+                Arc::new(roots),
+                provider.clone(),
+            )
+            .build()?;
+            let server_config = rustls::ServerConfig::builder_with_provider(provider.clone())
+                .with_safe_default_protocol_versions()?
                 .with_client_cert_verifier(verifier)
                 .with_single_cert(certs, load_private_key(&options.key_file)?)?;
             let (_, client_config) = test_tls_configs(&rustls::version::TLS13)?;
