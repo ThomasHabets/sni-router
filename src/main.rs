@@ -279,6 +279,7 @@ fn load_backend_tls(
         bail!("backend TLS client authentication requires both cert_file and key_file");
     }
     let builder = if pb.insecure {
+        #[allow(deprecated)]
         rustls::ClientConfig::builder()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(YoloVerifier {}))
@@ -287,6 +288,7 @@ fn load_backend_tls(
         let certs = rustls_native_certs::load_native_certs();
         roots.add_parsable_certificates(certs.certs);
 
+        #[allow(deprecated)]
         rustls::ClientConfig::builder().with_root_certificates(roots)
     };
     let mut cfg = if pb.cert_file.is_empty() {
@@ -316,6 +318,7 @@ fn load_tls(
     let certs = load_certs(&pb.cert_file)?;
     let key = load_private_key(&pb.key_file)?;
     Ok(Some(Arc::new({
+        #[allow(deprecated)]
         let cfg = rustls::ServerConfig::builder_with_protocol_versions(&[
             &rustls::version::TLS12,
             &rustls::version::TLS13,
@@ -325,6 +328,7 @@ fn load_tls(
         } else {
             let client_roots = Arc::new(load_root_store(&pb.mtls_ca)?);
 
+            #[allow(deprecated)]
             let verifier = rustls::server::WebPkiClientVerifier::builder(client_roots)
                 .build()
                 .context("build client cert verifier")?;
@@ -1980,8 +1984,10 @@ mod tests {
                     roots.add(cert.clone())?;
                 }
                 let roots = Arc::new(roots);
+                #[allow(deprecated)]
                 let verifier =
                     rustls::server::WebPkiClientVerifier::builder(roots.clone()).build()?;
+                #[allow(deprecated)]
                 let mut server_config =
                     rustls::ServerConfig::builder_with_protocol_versions(&[version])
                         .with_client_cert_verifier(verifier)
@@ -1995,6 +2001,7 @@ mod tests {
                     // Trust the local test identity while retaining full
                     // certificate and hostname verification on the backend.
                     config.dangerous().set_certificate_verifier(
+                        #[allow(deprecated)]
                         rustls::client::WebPkiServerVerifier::builder(roots).build()?,
                     );
                 }
@@ -2683,8 +2690,10 @@ handshake_timeout_ms: 1234
             for cert in &certs {
                 roots.add(cert.clone())?;
             }
+            #[allow(deprecated)]
             let verifier =
                 rustls::server::WebPkiClientVerifier::builder(Arc::new(roots)).build()?;
+            #[allow(deprecated)]
             let server_config = rustls::ServerConfig::builder()
                 .with_client_cert_verifier(verifier)
                 .with_single_cert(certs, load_private_key(&options.key_file)?)?;
