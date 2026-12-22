@@ -33,11 +33,11 @@ rules: <
                 # TLS encryption over the wire is handled by the kernel.
                 proxy: <
                         addr: "localhost:8080"
-                        frontend_tls: <
-                                cert_file: "fullchain.pem"
-                                key_file: "privkey.pem"
-                        >
                         proxy_header: true,
+                >
+                frontend_tls: <
+                        cert_file: "fullchain.pem"
+                        key_file: "privkey.pem"
                 >
         >
 >
@@ -73,10 +73,10 @@ rules: <
                 # TLS encryption over the wire is handled by the kernel.
                 pass: <
                         path: "pass.sock",
-                        frontend_tls: <
-                                cert_file: "fullchain.pem"
-                                key_file: "privkey.pem"
-                        >
+                >
+                frontend_tls: <
+                        cert_file: "fullchain.pem"
+                        key_file: "privkey.pem"
                 >
         >
 >
