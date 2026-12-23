@@ -976,15 +976,11 @@ struct Config {
 /// After going through rules, sorries and backups, we have finally found and
 /// connected to the backend we're going to use.
 ///
-/// The timeout is either the global config max lifetime or a per rule maximum.
-///
-/// The thing that actually connects to a backend doesn't know what the timeout
-/// is, nor does the connection loop need to know, so `ConnectedBackend` doesn't
-/// contain the timeout.
+/// The rule deadline includes time already spent connecting to the backend.
 struct RoutedConnection {
     sni: Option<String>,
     backend: ConnectedBackend,
-    timeout: Option<tokio::time::Duration>,
+    deadline: Option<tokio::time::Instant>,
 }
 
 /// A successfull connect has happened, and just needs to do its thing.
@@ -1468,26 +1464,30 @@ fn connect_or_handoff_backend<'a>(
     })
 }
 
-/// Same as `connect_or_handoff_backend`, but with the per rule timeout when
-/// trying to connect to that backend.
-///
-/// It's also running under the global `max_lifetime_ms`, like everything else.
-async fn connect_or_handoff_backend_with_timeout(
+/// Start the rule lifetime once, before connecting or handing off the stream.
+async fn connect_rule(
     id: usize,
     stream: tokio::net::TcpStream,
     bytes: Vec<u8>,
-    backend: &Backend,
-    timeout: Option<tokio::time::Duration>,
-) -> Result<ConnectedBackend> {
-    let fut = connect_or_handoff_backend(id, stream, bytes, backend);
-    if let Some(timeout) = timeout {
-        match tokio::time::timeout(timeout, fut).await {
-            Ok(r) => r,
-            Err(e) => Err(anyhow!("backend connect/handoff timeout: {e}")),
-        }
+    rule: &Rule,
+    sni: Option<String>,
+) -> Result<RoutedConnection> {
+    let deadline = rule
+        .timeout
+        .map(|timeout| tokio::time::Instant::now() + timeout);
+    let fut = connect_or_handoff_backend(id, stream, bytes, &rule.backend);
+    let backend = if let Some(deadline) = deadline {
+        tokio::time::timeout_at(deadline, fut)
+            .await
+            .context("backend connect/handoff timeout")??
     } else {
-        fut.await
-    }
+        fut.await?
+    };
+    Ok(RoutedConnection {
+        sni,
+        backend,
+        deadline,
+    })
 }
 
 fn acl_action(acl: &Acl, peer: &std::net::Ipv6Addr) -> protos::AclAction {
@@ -1539,18 +1539,7 @@ async fn route_and_connect(
                     }
                     SNI.with_label_values(&[bounded_label(&SNI_LABELS, &sni)])
                         .inc();
-                    return Ok(RoutedConnection {
-                        sni: Some(sni),
-                        backend: connect_or_handoff_backend_with_timeout(
-                            id,
-                            stream,
-                            bytes,
-                            &rule.backend,
-                            rule.timeout,
-                        )
-                        .await?,
-                        timeout: rule.timeout,
-                    });
+                    return connect_rule(id, stream, bytes, rule, Some(sni)).await;
                 }
                 SNI.with_label_values(&[UNKNOWN_SNI]).inc();
             } else {
@@ -1569,18 +1558,7 @@ async fn route_and_connect(
             bail!("rejected by default ACL");
         }
     }
-    Ok(RoutedConnection {
-        sni: None,
-        backend: connect_or_handoff_backend_with_timeout(
-            id,
-            stream,
-            bytes,
-            &config.default.backend,
-            config.default.timeout,
-        )
-        .await?,
-        timeout: config.default.timeout,
-    })
+    connect_rule(id, stream, bytes, &config.default, None).await
 }
 
 /// Handle connection.
@@ -1607,8 +1585,8 @@ async fn handle_conn(
     };
 
     let fut = handle_connected_backend(id, routed.backend, handshake_deadline);
-    if let Some(timeout) = routed.timeout {
-        let to = tokio::time::sleep(timeout);
+    if let Some(deadline) = routed.deadline {
+        let to = tokio::time::sleep_until(deadline);
         tokio::select! {
             res = fut => { res },
             () = to => {
