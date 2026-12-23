@@ -95,7 +95,8 @@ default: <
 ## TCP metrics
 
 The TCP `sni-router` collects Prometheus metrics and can push them to a gateway
-with `--prometheus URL`. `--prometheus-job` defaults to `sni-router`.
+with the `prometheus.url` config field. `prometheus.job` is optional and
+defaults to `sni-router`.
 
 The `sni` counter records the literal client-provided hostname only after a
 routing rule matches and its ACL accepts; unmatched and missing names use fixed
@@ -322,15 +323,14 @@ forwarded. `quic_pending_initial_bytes` reports current datagram buffering.
 ### Prometheus metrics
 
 Like the TCP binary, `sni-router-h3` can push metrics to a Prometheus
-Pushgateway. Export is disabled unless `--prometheus` is supplied:
+  Pushgateway. Export is disabled unless `prometheus.url` is set in the shared config:
 
 ```sh
-sni-router-h3 --listen '[::]:443' --config h3.conf \
-    --prometheus http://localhost:9091 --prometheus-job sni-router-h3
+sni-router-h3 --listen '[::]:443' --config h3.conf
 ```
 
 Metrics are pushed immediately and then every minute from a separate thread.
-Failures are logged and retried at the next interval. `--prometheus-job` defaults
+Failures are logged and retried at the next interval. `prometheus.job` defaults
 to `sni-router-h3` (the TCP binary defaults to `sni-router`). Both use the hostname
 as the `instance` grouping label. There is no HTTP scrape endpoint.
 

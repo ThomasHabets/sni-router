@@ -136,6 +136,14 @@ message QuicLbServer {
         string addr = 2;
 }
 
+message PrometheusConfig {
+        // Optional Prometheus Pushgateway URL. Omit to disable metric pushes.
+        string url = 1;
+
+        // Optional grouping job name. Defaults depend on the binary.
+        string job = 2;
+}
+
 message SNIConfig {
         repeated QuicLbConfig quic_lb = 5;
 
@@ -160,4 +168,6 @@ message SNIConfig {
         // Zero (the default) disables this timeout. Global and per-rule
         // max_lifetime_ms limits can still end a connection earlier.
         uint64 handshake_timeout_ms = 4;
+
+        PrometheusConfig prometheus = 7;
 }

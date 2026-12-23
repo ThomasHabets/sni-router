@@ -133,14 +133,6 @@ struct Opt {
     #[arg(long, short)]
     config: String,
 
-    /// Prometheus push gateway url. E.g. <http://localhost:9091>.
-    #[arg(long)]
-    prometheus: Option<String>,
-
-    /// Prometheus job name.
-    #[arg(long, default_value = "sni-router-h3")]
-    prometheus_job: String,
-
     #[command(flatten)]
     limits: Limits,
 }
@@ -179,6 +171,8 @@ struct LbConfig {
 
 #[derive(Debug)]
 struct Config {
+    prometheus_url: Option<String>,
+    prometheus_job: String,
     quic_lb: Vec<LbConfig>,
     max_lifetime: Option<Duration>,
     handshake_timeout: Option<Duration>,
@@ -332,6 +326,19 @@ async fn load_config(filename: &str) -> Result<Config> {
         quic_lb.push(LbConfig { codec, servers });
     }
     let mut config = Config {
+        prometheus_url: protocfg
+            .prometheus
+            .as_ref()
+            .and_then(|p| (!p.url.is_empty()).then_some(p.url.clone())),
+        prometheus_job: if protocfg
+            .prometheus
+            .as_ref()
+            .is_none_or(|p| p.job.is_empty())
+        {
+            "sni-router-h3".into()
+        } else {
+            protocfg.prometheus.as_ref().unwrap().job.clone()
+        },
         quic_lb,
         max_lifetime: (protocfg.max_lifetime_ms > 0)
             .then(|| Duration::from_millis(protocfg.max_lifetime_ms)),
@@ -1871,8 +1878,12 @@ async fn main() -> Result<()> {
             .await?;
     let mut router = Router::new(Arc::new(config), Duration::from_millis(opt.idle_timeout_ms));
     router.limits = opt.limits;
-    if let Some(url) = opt.prometheus {
-        metrics_push::start(router.metrics.registry.clone(), opt.prometheus_job, url)?;
+    if let Some(url) = router.config.prometheus_url.as_ref() {
+        metrics_push::start(
+            router.metrics.registry.clone(),
+            router.config.prometheus_job.clone(),
+            url.clone(),
+        )?;
     }
     mainloop(sockets, router, loader).await
 }
@@ -2368,25 +2379,16 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn prometheus_flags_are_opt_in() -> Result<()> {
-        let defaults = Opt::try_parse_from(["sni-router-h3", "-c", "h3.conf"])?;
-        assert!(defaults.prometheus.is_none());
-        assert_eq!(defaults.prometheus_job, "sni-router-h3");
-        let configured = Opt::try_parse_from([
-            "sni-router-h3",
-            "-c",
-            "h3.conf",
-            "--prometheus",
-            "http://localhost:9091",
-            "--prometheus-job",
-            "custom-h3",
-        ])?;
+    #[tokio::test]
+    async fn prometheus_settings_are_loaded_from_shared_config() -> Result<()> {
+        let config = make_config(
+            "default: < backend: < null: <> > > prometheus: < url: \"http://localhost:9091\" job: \"custom\" >",
+        )
+        .await?;
         assert_eq!(
-            configured.prometheus.as_deref(),
+            config.prometheus_url.as_deref(),
             Some("http://localhost:9091")
         );
-        assert_eq!(configured.prometheus_job, "custom-h3");
         Ok(())
     }
 

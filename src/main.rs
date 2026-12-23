@@ -208,14 +208,6 @@ struct Opt {
     /// Asciiproto config.
     #[arg(long, short)]
     config: String,
-
-    /// Prometheus push gateway url. E.g. <http://localhost:9091>.
-    #[arg(long)]
-    prometheus: Option<String>,
-
-    /// Prometheus job name.
-    #[arg(long, default_value = "sni-router")]
-    prometheus_job: String,
 }
 
 fn load_root_store(path: &str) -> Result<rustls::RootCertStore> {
@@ -458,6 +450,19 @@ fn load_config(filename: &str, allow_keylogging: bool) -> Result<Config> {
             Some(tokio::time::Duration::from_millis(protocfg.max_lifetime_ms))
         } else {
             None
+        },
+        prometheus_url: protocfg
+            .prometheus
+            .as_ref()
+            .and_then(|p| (!p.url.is_empty()).then_some(p.url.clone())),
+        prometheus_job: if protocfg
+            .prometheus
+            .as_ref()
+            .is_none_or(|p| p.job.is_empty())
+        {
+            "sni-router".into()
+        } else {
+            protocfg.prometheus.as_ref().unwrap().job.clone()
         },
         handshake_timeout: if protocfg.handshake_timeout_ms > 0 {
             Some(tokio::time::Duration::from_millis(
@@ -930,6 +935,8 @@ struct Rule {
 struct Config {
     max_lifetime: Option<tokio::time::Duration>,
     handshake_timeout: Option<tokio::time::Duration>,
+    prometheus_url: Option<String>,
+    prometheus_job: String,
     rules: Vec<Rule>,
     default: Rule,
 }
@@ -1836,10 +1843,11 @@ async fn main() -> Result<()> {
     })
     .await?;
 
-    if let Some(url) = opt.prometheus {
-        metrics_push::start(REGISTRY.clone(), opt.prometheus_job, url)?;
+    let config = Arc::new(config);
+    if let Some(url) = config.prometheus_url.as_ref() {
+        metrics_push::start(REGISTRY.clone(), config.prometheus_job.clone(), url.clone())?;
     }
-    mainloop(Arc::new(config), loader, listener).await
+    mainloop(config, loader, listener).await
 }
 
 #[cfg(test)]
