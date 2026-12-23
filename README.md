@@ -124,6 +124,8 @@ not possible for an attacker to set up the connection with a lax ACL and no
 mTLS, but be routed to a backend that handles both this "public" host, and one
 that should be more locked down. Keep backends separated.
 
+`::/0` filter also matches all IPv4 addresses.
+
 ## TCP metrics
 
 The TCP `sni-router` collects Prometheus metrics and can push them to a gateway
@@ -514,3 +516,9 @@ mappings until their connections have drained. Backend IDs must remain stable
 within an active configuration. Configurations and key files reload on SIGHUP;
 invalid reloads leave the previous configuration active. Existing paths retain
 their upstream sockets and deadlines. Router restart recovery is not guaranteed.
+
+## TLS KeyUpdate
+
+KeyUpdate is not handled, but will instead break the connection. This is
+intentional as we don't want post-kTLS registration to have access to connection
+secrets.

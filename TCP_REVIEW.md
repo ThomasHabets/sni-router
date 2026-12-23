@@ -33,3 +33,9 @@ timeouts are optional, so slow clients can keep arbitrarily many tasks alive.
 
 Fix direction: limit concurrent tasks across TCP accepts and received FD
 handoffs. Cover slow clients and capacity recovery in regression tests.
+
+## Manually added
+
+### No idle connection timeout
+
+There's a full connection timeout, but no idle timeout.
