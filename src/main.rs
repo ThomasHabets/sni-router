@@ -297,7 +297,16 @@ fn load_backend_tls(
         rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()?;
-    let builder = if pb.insecure {
+    let builder = if !pb.ca_file.is_empty() {
+        if pb.insecure {
+            bail!("backend TLS ca_file cannot be combined with insecure: true");
+        }
+        let roots = load_root_store(&pb.ca_file).context("loading backend TLS CA bundle")?;
+        if roots.is_empty() {
+            bail!("no CA certificates in backend TLS ca_file {}", pb.ca_file);
+        }
+        builder.with_root_certificates(roots)
+    } else if pb.insecure {
         builder
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(YoloVerifier {}))
@@ -1918,6 +1927,7 @@ mod tests {
             )
             .to_owned(),
             insecure,
+            ca_file: String::new(),
         }
     }
 
@@ -1985,6 +1995,7 @@ mod tests {
                     cert_file: cert,
                     key_file: key,
                     insecure,
+                    ca_file: String::new(),
                 });
             }
             for invalid in invalid {
@@ -2006,7 +2017,10 @@ mod tests {
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         for insecure in [false, true] {
             for version in [&rustls::version::TLS12, &rustls::version::TLS13] {
-                let options = test_backend_tls_options(insecure);
+                let mut options = test_backend_tls_options(insecure);
+                if !insecure {
+                    options.ca_file.clone_from(&options.cert_file);
+                }
                 let certs = load_certs(&options.cert_file)?;
                 let mut roots = rustls::RootCertStore::empty();
                 for cert in &certs {
@@ -2014,7 +2028,7 @@ mod tests {
                 }
                 let roots = Arc::new(roots);
                 let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
-                    roots.clone(),
+                    roots,
                     provider.clone(),
                 )
                 .build()?;
@@ -2027,19 +2041,7 @@ mod tests {
                 let server_config = Arc::new(server_config);
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
                 let addr = format!("localhost:{}", listener.local_addr()?.port());
-                let mut config = Arc::try_unwrap(load_backend_tls(&options, false)?).unwrap();
-                if !insecure {
-                    // Trust the local test identity while retaining full
-                    // certificate and hostname verification on the backend.
-                    config.dangerous().set_certificate_verifier(
-                        rustls::client::WebPkiServerVerifier::builder_with_provider(
-                            roots,
-                            provider.clone(),
-                        )
-                        .build()?,
-                    );
-                }
-                let client_config = Arc::new(config);
+                let client_config = load_backend_tls(&options, false)?;
                 let server = async {
                     let (stream, _) = listener.accept().await?;
                     let mut tls = tokio_rustls::TlsAcceptor::from(server_config.clone())

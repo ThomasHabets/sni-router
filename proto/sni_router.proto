@@ -83,9 +83,9 @@ message Backend {
                 // expiry checks. Configured client credentials still apply.
                 bool insecure = 3;
 
-                // If set, the server must be from this CA.
-                // string ca_file = 4;
-                //
+                // Optional PEM CA bundle replacing system roots. Incompatible with insecure.
+                string ca_file = 4;
+
                 // SNI to use. Defaults to the backend address.
                 // string sni = 5;
 

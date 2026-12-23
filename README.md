@@ -269,6 +269,11 @@ configuration active. Paths are relative to the process working directory and
 must be readable under `--restrict-dirs`.
 
 Backend certificates are verified against the system trust store by default.
+Set `ca_file: "/etc/sni-router/backend-ca.pem"` inside `backend_tls` to trust
+only the CA certificates in that PEM file. Hostname verification still applies.
+The file must contain at least one certificate. You can use `ca_file` with or
+without client authentication, but combining it with `insecure: true` is an error.
+
 `insecure: true` disables backend certificate verification but still supplies
 configured client credentials when the backend requests them.
 
