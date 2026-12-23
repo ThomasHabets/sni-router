@@ -21,6 +21,8 @@ mod privs;
 mod quic_lb;
 #[path = "../resolver.rs"]
 mod resolver;
+#[path = "../sni_labels.rs"]
+mod sni_labels;
 #[path = "../version.rs"]
 mod version;
 
@@ -68,8 +70,6 @@ const MAX_PENDING_DATAGRAMS: usize = 32;
 const MAX_PENDING_BYTES: usize = 128 * 1024;
 
 const MAX_CRYPTO_FRAGMENTS: usize = 128;
-const MAX_SNI_METRIC_LABELS: usize = 1024;
-const MAX_SNI_METRIC_LABEL_BYTES: usize = 255;
 
 fn positive_usize(value: &str) -> std::result::Result<usize, String> {
     value
@@ -1067,7 +1067,7 @@ impl Connection {
 struct Router {
     limits: Limits,
     pending_bytes: usize,
-    sni_metric_labels: HashSet<String>,
+    sni_labels: sni_labels::SniLabels,
     metrics: metrics::Metrics,
     config: Arc<Config>,
     packet_pool: Arc<PacketPool>,
@@ -1090,7 +1090,7 @@ impl Router {
             config,
             limits: Limits::default(),
             pending_bytes: 0,
-            sni_metric_labels: HashSet::new(),
+            sni_labels: sni_labels::SniLabels::default(),
             metrics: metrics::Metrics::default(),
             packet_pool: Arc::new(PacketPool::default()),
             idle_timeout,
@@ -1121,17 +1121,7 @@ impl Router {
     fn record_sni(&mut self, sni: Option<&str>) {
         let label = match sni {
             Some(name) if self.config.rules.iter().any(|rule| rule.re.is_match(name)) => {
-                if name.len() > MAX_SNI_METRIC_LABEL_BYTES
-                    || (!self.sni_metric_labels.contains(name)
-                        && self.sni_metric_labels.len() >= MAX_SNI_METRIC_LABELS)
-                {
-                    "<other>"
-                } else {
-                    if !self.sni_metric_labels.contains(name) {
-                        self.sni_metric_labels.insert(name.to_owned());
-                    }
-                    name
-                }
+                self.sni_labels.label(name)
             }
             Some(_) => "<unknown>",
             None => "<missing>",
@@ -2413,13 +2403,12 @@ mod tests {
         )
         .await?;
         let mut router = Router::new(Arc::new(config), Duration::from_secs(60));
-        for n in 0..MAX_SNI_METRIC_LABELS + 100 {
+        for n in 0..1024 + 100 {
             router.record_sni(Some(&format!("{n}.example")));
         }
         router.record_sni(Some("0.example"));
-        router.record_sni(Some(&"x".repeat(MAX_SNI_METRIC_LABEL_BYTES + 1)));
+        router.record_sni(Some(&"x".repeat(256)));
         router.record_sni(None);
-        assert_eq!(router.sni_metric_labels.len(), MAX_SNI_METRIC_LABELS);
         assert_eq!(
             router.metrics.sni.with_label_values(&["<other>"]).get(),
             101
@@ -2433,7 +2422,7 @@ mod tests {
             .iter()
             .find(|family| family.name() == "sni")
             .unwrap();
-        assert_eq!(family.get_metric().len(), MAX_SNI_METRIC_LABELS + 2);
+        assert_eq!(family.get_metric().len(), 1024 + 2);
         assert_eq!(
             router
                 .route_for_sni("127.0.0.1:1".parse()?, Some("new.example".to_owned()))?

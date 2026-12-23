@@ -98,16 +98,17 @@ The TCP `sni-router` collects Prometheus metrics and can push them to a gateway
 with the `prometheus.url` config field. `prometheus.job` is optional and
 defaults to `sni-router`.
 
-The `sni` counter records the literal client-provided hostname only after a
-routing rule matches and its ACL accepts; unmatched and missing names use fixed
-labels. Each observed matching hostname creates a metric series retained for
-the lifetime of the process. A regex permitting unbounded distinct matching
-SNIs therefore necessarily permits unbounded metric storage, even after those
-connections close.
+The `sni` counter records the client-provided hostname only after a routing rule
+matches and its ACL accepts; unmatched and missing names use the fixed labels
+`<unknown>` and `<missing>`.
 
 `frontend_handshakes` also records the actual TLS SNI on successful frontend
-handshakes, including default frontend-TLS routes. Disabling metric export does
-not stop collection or retention.
+handshakes, including default frontend-TLS routes.
+
+Metric series are retained for the lifetime of the process, even if metric
+export is disabled. To bound memory use, each of the two metrics uses at most
+1024 distinct client-provided names. Additional names, and names longer than
+255 bytes, are counted under `<other>`. This does not affect routing.
 
 ## Configuration reloads
 

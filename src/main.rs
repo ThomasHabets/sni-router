@@ -36,7 +36,7 @@
 use std::os::unix::io::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex};
 
 use prometheus::Histogram;
 use rustls::pki_types::pem::PemObject;
@@ -46,6 +46,7 @@ mod config_loader;
 mod metrics_push;
 mod privs;
 mod resolver;
+mod sni_labels;
 mod version;
 
 use anyhow::anyhow;
@@ -91,6 +92,15 @@ static SNI: LazyLock<prometheus::IntCounterVec> = LazyLock::new(|| {
     REGISTRY.register(Box::new(metric.clone())).unwrap();
     metric
 });
+
+// Separate budgets, since default routes put arbitrary names in
+// `frontend_handshakes`, which must not displace names matching a rule.
+static SNI_LABELS: LazyLock<Mutex<sni_labels::SniLabels>> = LazyLock::new(Mutex::default);
+static HANDSHAKE_SNI_LABELS: LazyLock<Mutex<sni_labels::SniLabels>> = LazyLock::new(Mutex::default);
+
+fn bounded_label<'a>(labels: &Mutex<sni_labels::SniLabels>, name: &'a str) -> &'a str {
+    labels.lock().expect("SNI label lock poisoned").label(name)
+}
 
 static FRONTEND_HANDSHAKES: LazyLock<prometheus::IntCounterVec> = LazyLock::new(|| {
     let metric = prometheus::IntCounterVec::new(
@@ -1028,7 +1038,9 @@ fn process_buffered_tls_records(
 }
 
 fn record_frontend_handshake(tls: &rustls::ServerConnection) {
-    let hs_sni = tls.server_name().unwrap_or("<missing>");
+    let hs_sni = tls.server_name().map_or(MISSING_SNI, |name| {
+        bounded_label(&HANDSHAKE_SNI_LABELS, name)
+    });
     let hs_version = tls
         .protocol_version()
         .map_or_else(|| "<unknown>".to_string(), |k| format!("{k:?}"));
@@ -1515,7 +1527,8 @@ async fn route_and_connect(
                         }
                         protos::AclAction::Accept => {}
                     }
-                    SNI.with_label_values(&[&sni]).inc();
+                    SNI.with_label_values(&[bounded_label(&SNI_LABELS, &sni)])
+                        .inc();
                     return Ok(RoutedConnection {
                         sni: Some(sni),
                         backend: connect_or_handoff_backend_with_timeout(
@@ -2384,6 +2397,59 @@ handshake_timeout_ms: 1234
         let config =
             make_config(r#"default: < backend: < proxy: < addr: "localhost:443" > sorry: <> > >"#);
         assert!(config.is_err(), "unexpected config: {config:?}");
+    }
+
+    /// A `ClientHello` record with only an SNI extension.
+    fn clienthello_record(sni: &str) -> Vec<u8> {
+        fn prefixed(body: &[u8]) -> Vec<u8> {
+            let len = u16::try_from(body.len()).unwrap();
+            [&len.to_be_bytes(), body].concat()
+        }
+        let names = prefixed(&[&[0], prefixed(sni.as_bytes()).as_slice()].concat());
+        let extensions = prefixed(&[&[0, 0], prefixed(&names).as_slice()].concat());
+        let mut body = vec![3, 3];
+        body.extend([0; 32]); // Random.
+        body.push(0); // Session ID.
+        body.extend([0, 2, 0x13, 1]); // Cipher suites.
+        body.extend([1, 0]); // Compression methods.
+        body.extend(extensions);
+        let hello = [&[1, 0], prefixed(&body).as_slice()].concat();
+        [&[22, 3, 1], prefixed(&hello).as_slice()].concat()
+    }
+
+    /// Route a connection that sent the given `ClientHello`.
+    async fn route_sni(config: &Config, sni: &str) -> Result<RoutedConnection> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let _client = tokio::net::TcpStream::connect(listener.local_addr()?).await?;
+        let (stream, _) = listener.accept().await?;
+        route_and_connect(0, stream, clienthello_record(sni), config).await
+    }
+
+    #[tokio::test]
+    async fn oversized_sni_is_not_used_as_metric_label() -> Result<()> {
+        let config = make_config(
+            r#"
+rules: < regex: ".*[.]oversized[.]example" backend: < null: <> > >
+default: < backend: < null: <> > >
+"#,
+        )?;
+        let long = format!("{}.oversized.example", "x".repeat(10_000));
+        for sni in ["www.oversized.example", &long] {
+            assert_eq!(route_sni(&config, sni).await?.sni.as_deref(), Some(sni));
+        }
+        let families = REGISTRY.gather();
+        let labels: Vec<_> = families
+            .iter()
+            .find(|family| family.name() == "sni")
+            .unwrap()
+            .get_metric()
+            .iter()
+            .map(|metric| metric.get_label()[0].value().to_owned())
+            .collect();
+        assert!(labels.iter().any(|l| l == "www.oversized.example"));
+        assert!(labels.iter().any(|l| l == "<other>"));
+        assert!(!labels.contains(&long));
+        Ok(())
     }
 
     #[tokio::test]
