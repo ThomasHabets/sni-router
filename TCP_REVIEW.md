@@ -40,6 +40,10 @@ handoffs. Cover slow clients and capacity recovery in regression tests.
 
 There's a full connection timeout, but no idle timeout.
 
+### Cut off TCP connections look like they ended fine
+
+If we don't get a TLS close then that should be a failure. Oh well.
+
 ### We pre-allocate room for ClientHello
 
 `ensure_bytes_available` preallocates up to 64KiB from just 5 bytes. But then
