@@ -2,6 +2,17 @@ use anyhow::{Context, Result, anyhow};
 use caps::CapSet;
 use tracing::{info, trace, warn};
 
+pub(crate) fn check_root(allow_root: bool) -> Result<()> {
+    use nix::unistd::{geteuid, getuid};
+
+    if !allow_root && (getuid().is_root() || geteuid().is_root()) {
+        anyhow::bail!(
+            "Running as root is discouraged. Use an unprivileged account or pass --allow-root to acknowledge the risk."
+        );
+    }
+    Ok(())
+}
+
 /// Drop privs suitable for SNI router.
 ///
 /// # Errors

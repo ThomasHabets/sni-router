@@ -183,6 +183,10 @@ fn parse_octal(s: &str) -> Result<u32, std::num::ParseIntError> {
 #[derive(clap::Parser)]
 #[clap(version)]
 struct Opt {
+    /// Allow running as root, acknowledging that this is discouraged.
+    #[arg(long)]
+    allow_root: bool,
+
     /// Verbosity level. Can be error, warn info, debug, or trace.
     #[arg(long, short, default_value = "info")]
     verbose: String,
@@ -1800,6 +1804,7 @@ enum BoundListener {
 // privileges are dropped per thread.
 fn main() -> Result<()> {
     let opt = Opt::parse();
+    privs::check_root(opt.allow_root)?;
 
     // This is only needed for integration tests, that get multiple crypto
     // implementation features turned on, so we have to pick one.

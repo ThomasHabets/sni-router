@@ -191,6 +191,10 @@ configured addresses. Existing connections retain their selected backend.
 
 ## Privileges
 
+Run both routers as an unprivileged user. If the real or effective UID is
+zero, the router exits before binding unless you pass `--allow-root` to
+acknowledge that running as root is discouraged.
+
 Both routers bind their listening socket, then drop all capabilities and enter
 a Landlock sandbox before starting any other thread. If started as root:
 

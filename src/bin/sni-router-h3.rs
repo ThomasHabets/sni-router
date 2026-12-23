@@ -132,6 +132,10 @@ impl Default for Limits {
 #[derive(clap::Parser)]
 #[clap(version)]
 struct Opt {
+    /// Allow running as root, acknowledging that this is discouraged.
+    #[arg(long)]
+    allow_root: bool,
+
     /// Verbosity level. Can be error, warn info, debug, or trace.
     #[arg(long, short, default_value = "info")]
     verbose: String,
@@ -2072,6 +2076,7 @@ fn bind_std_udp_socket(addr: SocketAddr, dual_stack: bool) -> Result<std::net::U
 // privileges are dropped per thread.
 fn main() -> Result<()> {
     let opt = Opt::parse();
+    privs::check_root(opt.allow_root)?;
 
     tracing_subscriber::fmt()
         .with_env_filter(&opt.verbose)
