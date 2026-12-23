@@ -57,7 +57,9 @@ impl<T: Send + 'static> Loader<T> {
     pub(crate) fn request(&self) -> Result<()> {
         match self.requests.try_send(()) {
             Ok(()) => info!("Requested config reload"),
-            Err(mpsc::error::TrySendError::Full(())) => {} // Already queued.
+            Err(mpsc::error::TrySendError::Full(())) => {
+                info!("Requested config reload while already in progress");
+            }
             Err(mpsc::error::TrySendError::Closed(())) => anyhow::bail!("config loader stopped"),
         }
         Ok(())
