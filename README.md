@@ -306,15 +306,22 @@ default: <
 
 ### Resource limits
 
-The HTTP/3 router applies these global limits by default. All values must be
+The HTTP/3 router applies these limits by default. All values must be
 positive integers and can be changed with command-line flags:
 
 | Flag | Default | Limits |
 | --- | --- | --- |
 | `--max-paths` | 1024 | Retained backend paths, each with a UDP socket and reader task |
+| `--max-paths-per-client` | 64 | Retained backend paths per client |
 | `--max-pending-handshakes` | 1024 | Simultaneous ClientHello reassemblies |
+| `--max-pending-handshakes-per-client` | 64 | Simultaneous ClientHello reassemblies per client |
 | `--max-pending-bytes` | 16777216 (16 MiB) | Total buffered Initial datagram bytes across pending handshakes |
 | `--max-cids-per-path` | 64 | Retained CIDs per backend path, including initial and learned IDs |
+
+A client is one IPv4 address or one IPv6 /64, regardless of port. The per-client
+limits stop a single client from using up the global ones. Raise them if many
+users share an address, such as behind carrier-grade NAT. They don't protect
+against floods from many networks or from spoofed source addresses.
 
 When a limit is reached, the router refuses new allocations without evicting
 existing routes. A new handshake that would exceed a path's CID budget is
@@ -330,7 +337,8 @@ budget measures datagram buffering; CRYPTO reassembly and metadata consume
 additional memory bounded by the per-handshake limits.
 
 Resource drops are counted by `quic_routing_dropped_datagrams_total` with reasons
-`path_limit`, `pending_handshake_limit`, `pending_bytes_limit`,
+`path_limit`, `client_path_limit`, `pending_handshake_limit`,
+`client_pending_handshake_limit`, `pending_bytes_limit`,
 `crypto_fragment_limit`, and `cid_limit`. `quic_cid_limit_total` also counts
 attempts to add CID aliases beyond the budget, even when the packet itself is
 forwarded. `quic_pending_initial_bytes` reports current datagram buffering.

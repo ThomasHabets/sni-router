@@ -85,9 +85,17 @@ struct Limits {
     #[arg(long = "max-paths", default_value_t = 1024, value_parser = positive_usize)]
     paths: usize,
 
+    /// Maximum retained backend paths per client (IPv4 address or IPv6 /64).
+    #[arg(long = "max-paths-per-client", default_value_t = 64, value_parser = positive_usize)]
+    paths_per_client: usize,
+
     /// Maximum simultaneous `ClientHello` reassemblies.
     #[arg(long = "max-pending-handshakes", default_value_t = 1024, value_parser = positive_usize)]
     pending_handshakes: usize,
+
+    /// Maximum simultaneous `ClientHello` reassemblies per client (IPv4 address or IPv6 /64).
+    #[arg(long = "max-pending-handshakes-per-client", default_value_t = 64, value_parser = positive_usize)]
+    pending_handshakes_per_client: usize,
 
     /// Maximum total buffered Initial datagram bytes across pending handshakes.
     #[arg(long = "max-pending-bytes", default_value_t = 16 * 1024 * 1024, value_parser = positive_usize)]
@@ -102,7 +110,9 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             paths: 1024,
+            paths_per_client: 64,
             pending_handshakes: 1024,
+            pending_handshakes_per_client: 64,
             pending_bytes: 16 * 1024 * 1024,
             cids_per_path: 64,
         }
@@ -381,6 +391,43 @@ fn peer_ip_v6(peer: SocketAddr) -> Ipv6Addr {
     match peer.ip() {
         IpAddr::V4(v4) => v4.to_ipv6_mapped(),
         IpAddr::V6(v6) => v6,
+    }
+}
+
+/// Number of resources held per client network.
+///
+/// IPv6 clients are grouped by /64, since a single host commonly controls all
+/// addresses in one.
+#[derive(Default)]
+struct ClientCounts(HashMap<Ipv6Addr, usize>);
+
+impl ClientCounts {
+    fn key(peer: SocketAddr) -> Ipv6Addr {
+        let ip = peer_ip_v6(peer);
+        if ip.to_ipv4_mapped().is_some() {
+            ip
+        } else {
+            Ipv6Addr::from_bits(ip.to_bits() & (u128::MAX << 64))
+        }
+    }
+
+    fn get(&self, peer: SocketAddr) -> usize {
+        self.0.get(&Self::key(peer)).copied().unwrap_or(0)
+    }
+
+    fn add(&mut self, peer: SocketAddr) {
+        *self.0.entry(Self::key(peer)).or_default() += 1;
+    }
+
+    fn remove(&mut self, peer: SocketAddr) {
+        if let std::collections::hash_map::Entry::Occupied(mut entry) =
+            self.0.entry(Self::key(peer))
+        {
+            *entry.get_mut() -= 1;
+            if *entry.get() == 0 {
+                entry.remove();
+            }
+        }
     }
 }
 
@@ -1033,6 +1080,8 @@ struct Router {
     lb_paths: HashMap<(SocketAddr, SocketAddr), usize>,
     client_routes: HashMap<SocketAddr, HashSet<usize>>,
     pending: HashMap<(SocketAddr, Vec<u8>), PendingConnection>,
+    client_paths: ClientCounts,
+    client_pending: ClientCounts,
 }
 
 impl Router {
@@ -1051,12 +1100,15 @@ impl Router {
             lb_paths: HashMap::new(),
             client_routes: HashMap::new(),
             pending: HashMap::new(),
+            client_paths: ClientCounts::default(),
+            client_pending: ClientCounts::default(),
         }
     }
 
     fn remove_pending(&mut self, key: &(SocketAddr, Vec<u8>)) -> Option<PendingConnection> {
         let pending = self.pending.remove(key)?;
         self.pending_bytes -= pending.buffered_bytes;
+        self.client_pending.remove(pending.client_addr);
         self.metrics
             .pending_bytes
             .set(i64::try_from(self.pending_bytes).unwrap_or(i64::MAX));
@@ -1379,11 +1431,15 @@ impl Router {
             .pending
             .get(&pending_key)
             .map_or(0, |pending| pending.datagrams.len());
-        if !self.pending.contains_key(&pending_key)
-            && self.pending.len() >= self.limits.pending_handshakes
-        {
-            self.metrics.dropped("pending_handshake_limit", 1);
-            return Ok(());
+        if !self.pending.contains_key(&pending_key) {
+            if self.client_pending.get(peer) >= self.limits.pending_handshakes_per_client {
+                self.metrics.dropped("client_pending_handshake_limit", 1);
+                return Ok(());
+            }
+            if self.pending.len() >= self.limits.pending_handshakes {
+                self.metrics.dropped("pending_handshake_limit", 1);
+                return Ok(());
+            }
         }
         if self
             .pending_bytes
@@ -1397,6 +1453,7 @@ impl Router {
         let progress: std::result::Result<Option<Option<String>>, &'static str> = (|| {
             let pending = self.pending.entry(pending_key.clone()).or_insert_with(|| {
                 self.metrics.pending.inc();
+                self.client_pending.add(peer);
                 PendingConnection::new(peer, decrypted.dcid.clone(), now)
             });
             // Buffer first: a rejected datagram must not grow CID/CRYPTO state.
@@ -1516,9 +1573,16 @@ impl Router {
             self.metrics.dropped("cid_limit", pending.datagrams.len());
             return None;
         }
-        if existing_id.is_none() && self.connections.len() >= self.limits.paths {
-            self.metrics.dropped("path_limit", pending.datagrams.len());
-            return None;
+        if existing_id.is_none() {
+            if self.client_paths.get(pending.client_addr) >= self.limits.paths_per_client {
+                self.metrics
+                    .dropped("client_path_limit", pending.datagrams.len());
+                return None;
+            }
+            if self.connections.len() >= self.limits.paths {
+                self.metrics.dropped("path_limit", pending.datagrams.len());
+                return None;
+            }
         }
         Some(requested_cids)
     }
@@ -1621,6 +1685,7 @@ impl Router {
                 sni: route.sni.clone(),
             },
         );
+        self.client_paths.add(pending.client_addr);
         self.metrics.paths.inc();
         self.metrics.active_paths.inc();
         for cid in cids {
@@ -1684,6 +1749,7 @@ impl Router {
             .collect();
         for conn_id in expired {
             if let Some(conn) = self.connections.remove(&conn_id) {
+                self.client_paths.remove(conn.client_addr);
                 self.metrics.active_paths.dec();
                 debug!(
                     "forgetting QUIC connection id={conn_id} sni={:?} age_ms={} idle_ms={}",
@@ -1720,6 +1786,7 @@ impl Router {
                 && now.duration_since(pending.created) < pending_timeout;
             if !keep {
                 self.pending_bytes -= pending.buffered_bytes;
+                self.client_pending.remove(pending.client_addr);
                 self.metrics
                     .dropped("pending_timeout", pending.datagrams.len());
                 debug!(
@@ -1934,9 +2001,19 @@ mod tests {
             defaults.limits.cids_per_path,
             Limits::default().cids_per_path
         );
+        assert_eq!(
+            defaults.limits.paths_per_client,
+            Limits::default().paths_per_client
+        );
+        assert_eq!(
+            defaults.limits.pending_handshakes_per_client,
+            Limits::default().pending_handshakes_per_client
+        );
         for flag in [
             "--max-paths",
+            "--max-paths-per-client",
             "--max-pending-handshakes",
+            "--max-pending-handshakes-per-client",
             "--max-pending-bytes",
             "--max-cids-per-path",
         ] {
@@ -1944,7 +2021,9 @@ mod tests {
             assert!(
                 [
                     parsed.limits.paths,
+                    parsed.limits.paths_per_client,
                     parsed.limits.pending_handshakes,
+                    parsed.limits.pending_handshakes_per_client,
                     parsed.limits.pending_bytes,
                     parsed.limits.cids_per_path
                 ]
@@ -2124,6 +2203,86 @@ mod tests {
         assert_eq!(router.connections.len(), 1);
         assert_eq!(router.next_connection_id, 2);
         router.connections[&1].backend_task.abort();
+        Ok(())
+    }
+
+    #[test]
+    fn client_counts_group_ipv6_by_prefix_and_release_entries() -> Result<()> {
+        let mut counts = ClientCounts::default();
+        counts.add("[2001:db8::1]:1".parse()?);
+        counts.add("[2001:db8::ffff:0:0:2]:2".parse()?);
+        counts.add("[::ffff:192.0.2.1]:1".parse()?);
+        assert_eq!(counts.get("[2001:db8::3]:3".parse()?), 2);
+        assert_eq!(counts.get("[2001:db8:0:1::1]:1".parse()?), 0);
+        assert_eq!(counts.get("192.0.2.1:2".parse()?), 1);
+        assert_eq!(counts.get("192.0.2.2:1".parse()?), 0);
+        counts.remove("[2001:db8::3]:3".parse()?);
+        counts.remove("[2001:db8::3]:3".parse()?);
+        counts.remove("192.0.2.1:2".parse()?);
+        assert!(counts.0.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn one_client_cannot_exhaust_paths_or_pending_handshakes() -> Result<()> {
+        let backend = UdpSocket::bind("127.0.0.1:0").await?;
+        let config = make_config(&format!(
+            "default: < backend: < proxy: < addr: \"{}\" > > >",
+            backend.local_addr()?
+        ))
+        .await?;
+        let mut router = Router::new(Arc::new(config), Duration::from_secs(60));
+        router.limits.paths = 3;
+        router.limits.paths_per_client = 2;
+        router.limits.pending_handshakes = 3;
+        router.limits.pending_handshakes_per_client = 2;
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let other: SocketAddr = "127.0.0.2:40001".parse()?;
+        let hello = minimal_clienthello_sni("good.example");
+        let (start, end) = hello.split_at(hello.len() / 2);
+
+        // Varying the source port must not evade the limits.
+        for n in 0..4u8 {
+            let peer = SocketAddr::new("127.0.0.1".parse()?, 40001 + u16::from(n));
+            let first = protected_initial_packet(&[n; 8], b"", &crypto_frame(0, start));
+            router.handle_datagram(peer, &first, &tx).await?;
+        }
+        let first = protected_initial_packet(b"another1", b"", &crypto_frame(0, start));
+        router.handle_datagram(other, &first, &tx).await?;
+        assert_eq!(router.pending.len(), 3);
+
+        // Completing a handshake releases its pending slot.
+        let second =
+            protected_initial_packet(b"another1", b"", &crypto_frame(start.len() as u64, end));
+        router.handle_datagram(other, &second, &tx).await?;
+        assert_eq!(router.connections.len(), 1);
+        assert_eq!(router.client_pending.get(other), 0);
+        let old = Instant::now().checked_sub(Duration::from_secs(61)).unwrap();
+        for pending in router.pending.values_mut() {
+            pending.created = old;
+        }
+        router.cleanup();
+        assert!(router.client_pending.0.is_empty());
+
+        router.connections.get_mut(&0).unwrap().deadline = Some(Instant::now());
+        router.cleanup();
+        assert!(router.client_paths.0.is_empty());
+        for n in 0..4u8 {
+            let peer = SocketAddr::new("127.0.0.1".parse()?, 40001 + u16::from(n));
+            let packet = protected_initial_packet(&[n; 8], b"", &crypto_frame(0, &hello));
+            router.handle_datagram(peer, &packet, &tx).await?;
+        }
+        assert_eq!(router.connections.len(), 2);
+        let packet = protected_initial_packet(b"another2", b"", &crypto_frame(0, &hello));
+        router.handle_datagram(other, &packet, &tx).await?;
+        assert_eq!(router.connections.len(), 3);
+        for reason in ["client_path_limit", "client_pending_handshake_limit"] {
+            let drops = router.metrics.drops.with_label_values(&[reason]).get();
+            assert_eq!(drops, 2, "{reason}");
+        }
+        for conn in router.connections.values() {
+            conn.backend_task.abort();
+        }
         Ok(())
     }
 
