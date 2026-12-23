@@ -40,9 +40,12 @@ handoffs. Cover slow clients and capacity recovery in regression tests.
 
 There's a full connection timeout, but no idle timeout.
 
-### Cut off TCP connections look like they ended fine
+### Cut off TLS connections look like they ended fine
 
-If we don't get a TLS close then that should be a failure. Oh well.
+If we don't get a TLS close then that should be a failure for the application.
+Oh well.
+
+This goes for TLS in multiple places here.
 
 ### We pre-allocate room for ClientHello
 
