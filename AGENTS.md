@@ -21,6 +21,8 @@
   different SNI. Also out of scope.
 * For all the above, this means do NOT share backends between different
   sni-router access policies.
+* Sorry backends may have lower access permissions than the main backend. They
+  are expected to not serve anything secret.
 
 ## Presubmits
 
