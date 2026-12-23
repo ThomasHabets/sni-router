@@ -10,8 +10,7 @@ static HOSTNAME: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| {
             std::fs::read_to_string("/etc/hostname")
-                .map(|name| name.trim_end().to_owned())
-                .unwrap_or_else(|_| "unknown".to_owned())
+                .map_or_else(|_| "unknown".to_owned(), |name| name.trim_end().to_owned())
         })
 });
 

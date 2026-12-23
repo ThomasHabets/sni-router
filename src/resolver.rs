@@ -49,7 +49,7 @@ mod hickory {
     use std::sync::{Arc, OnceLock, RwLock};
     use std::time::Duration;
 
-    use super::*;
+    use super::{Context, Result};
     use hickory_resolver::{Hosts, TokioResolver};
 
     type SharedResolver = Arc<RwLock<Arc<TokioResolver>>>;
@@ -277,7 +277,7 @@ mod tests {
             assert_eq!(lookup_host(addr).await?, vec![addr.parse::<SocketAddr>()?]);
         }
         let localhost = lookup_host("localhost:8443").await?;
-        assert!(!localhost.is_empty());
+        assert_ne!(localhost, Vec::<SocketAddr>::new());
         assert!(
             localhost
                 .iter()

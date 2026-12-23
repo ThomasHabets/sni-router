@@ -57,6 +57,12 @@ use tokio::net::UnixDatagram;
 use tracing::Instrument;
 use tracing::{debug, error, info, trace, warn};
 
+// Prost derives these identifiers and method signatures from the wire schema.
+#[allow(
+    clippy::struct_field_names,
+    clippy::trivially_copy_pass_by_ref,
+    clippy::doc_markdown
+)]
 mod protos {
     include!(concat!(env!("OUT_DIR"), "/sni_router.rs"));
 }
@@ -173,15 +179,15 @@ struct Opt {
     #[arg(long, short)]
     listen: Option<std::net::SocketAddr>,
 
-    /// Unix datagram socket path to receive SCM_RIGHTS handoffs on instead of TCP accepts.
+    /// Unix datagram socket path to receive `SCM_RIGHTS` handoffs on instead of TCP accepts.
     #[arg(long, value_name = "PATH", conflicts_with = "listen")]
     listen_unix_datagram: Option<std::path::PathBuf>,
 
-    /// Unix datagram socket path to receive SCM_RIGHTS handoffs on instead of TCP accepts.
+    /// Unix datagram socket path to receive `SCM_RIGHTS` handoffs on instead of TCP accepts.
     #[arg(long, value_name = "GROUP", conflicts_with = "listen")]
     unix_group: Option<String>,
 
-    /// Unix datagram socket path to receive SCM_RIGHTS handoffs on instead of TCP accepts.
+    /// Unix datagram socket path to receive `SCM_RIGHTS` handoffs on instead of TCP accepts.
     #[arg(
         long,
         value_parser=parse_octal,
@@ -203,7 +209,7 @@ struct Opt {
     #[arg(long, short)]
     config: String,
 
-    /// Prometheus push gateway url. E.g. http://localhost:9091.
+    /// Prometheus push gateway url. E.g. <http://localhost:9091>.
     #[arg(long)]
     prometheus: Option<String>,
 
@@ -367,7 +373,7 @@ fn load_acl(pb: &protos::Acl) -> Result<Acl> {
         }
         rules.push(AclRule {
             source,
-            action: rule.action().clone(),
+            action: rule.action(),
         });
     }
     Ok(Acl {
@@ -420,7 +426,7 @@ fn load_backend(
                 backend_tls: p
                     .backend_tls
                     .as_ref()
-                    .map(|pb| load_backend_tls(&pb, allow_keylogging))
+                    .map(|pb| load_backend_tls(pb, allow_keylogging))
                     .transpose()?,
                 sorry,
             }
@@ -440,9 +446,7 @@ fn load_config(filename: &str, allow_keylogging: bool) -> Result<Config> {
     let md = pool
         .get_message_by_name("sni_router.SNIConfig")
         .ok_or(anyhow!("Unable to reflect SNIConfig"))?;
-    let cwd = std::env::current_dir()
-        .map(|c| c.display().to_string())
-        .unwrap_or("<unknown>".to_string());
+    let cwd = std::env::current_dir().map_or("<unknown>".to_string(), |c| c.display().to_string());
     let txt = std::fs::read_to_string(filename)
         .context(anyhow!("opening {filename:?} from cwd {cwd:?}"))?;
     let dyn_msg = prost_reflect::DynamicMessage::parse_text_format(md, &txt)?;
@@ -505,7 +509,7 @@ fn load_rule(rule: &protos::Rule, is_default: bool, allow_keylogging: bool) -> R
                 rules: vec![],
                 default_action: protos::AclAction::Accept,
             }),
-            |a| load_acl(&a),
+            load_acl,
         )?,
         timeout: {
             let t = rule.max_lifetime_ms;
@@ -686,7 +690,7 @@ async fn pass_fd_over_uds(
     Ok(())
 }
 
-/// Convert a fd received over unix socket to tokio TcpStream.
+/// Convert a fd received over unix socket to tokio `TcpStream`.
 fn tcp_stream_from_received_fd(fd: OwnedFd) -> std::io::Result<tokio::net::TcpStream> {
     let stream = unsafe { std::net::TcpStream::from_raw_fd(fd.into_raw_fd()) };
     stream.set_nonblocking(true)?;
@@ -734,10 +738,7 @@ fn recv_fd_over_uds_now(sock: &UnixDatagram) -> std::io::Result<(tokio::net::Tcp
     if flags.contains(nix::sys::socket::MsgFlags::MSG_TRUNC) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            format!(
-                "UDS datagram data truncated at {} bytes",
-                UDS_DGRAM_BUF_CAPACITY
-            ),
+            format!("UDS datagram data truncated at {UDS_DGRAM_BUF_CAPACITY} bytes"),
         ));
     }
     if flags.contains(nix::sys::socket::MsgFlags::MSG_CTRUNC) {
@@ -1019,6 +1020,34 @@ fn process_buffered_tls_records(
     Ok(())
 }
 
+fn record_frontend_handshake(tls: &rustls::ServerConnection) {
+    let hs_sni = tls.server_name().unwrap_or("<missing>");
+    let hs_version = tls
+        .protocol_version()
+        .map_or_else(|| "<unknown>".to_string(), |k| format!("{k:?}"));
+    let hs_kind = tls
+        .handshake_kind()
+        .map_or_else(|| "<unknown>".to_string(), |k| format!("{k:?}"));
+    let hs_cipher = tls
+        .negotiated_cipher_suite()
+        .map_or_else(|| "<unknown>".to_string(), |k| format!("{k:?}"));
+    let (hs_key_exchange_full, hs_key_exchange) = tls.negotiated_key_exchange_group().map_or_else(
+        || ("<unknown>".to_string(), "<unknown>".to_string()),
+        |k| {
+            (
+                format!("{k:?}"),
+                k.name().as_str().unwrap_or("<bad group>").to_string(),
+            )
+        },
+    );
+    FRONTEND_HANDSHAKES
+        .with_label_values(&[hs_sni, &hs_version, &hs_kind, &hs_cipher, &hs_key_exchange])
+        .inc();
+    debug!(
+        "Handshake done using version {hs_version}, handshake kind {hs_kind}, cipher {hs_cipher}, kx {hs_key_exchange_full}"
+    );
+}
+
 /// Perform TLS handshake and setsockopt with kTLS.
 ///
 /// Returns the new stream and the new initial bytes.
@@ -1065,44 +1094,9 @@ async fn tls_handshake(
         }
         let still_handshaking = tls.is_handshaking();
         if !still_handshaking {
-            HANDSHAKE_LATENCY.observe(handshake_start.elapsed().as_millis() as f64);
+            HANDSHAKE_LATENCY.observe(handshake_start.elapsed().as_secs_f64() * 1000.0);
 
-            {
-                let hs_sni = tls.server_name().unwrap_or("<missing>");
-                let hs_version = tls
-                    .protocol_version()
-                    .map(|k| format!("{k:?}"))
-                    .unwrap_or("<unknown>".to_string());
-                let hs_kind = tls
-                    .handshake_kind()
-                    .map(|k| format!("{k:?}"))
-                    .unwrap_or("<unknown>".to_string());
-                let hs_cipher = tls
-                    .negotiated_cipher_suite()
-                    .map(|k| format!("{k:?}"))
-                    .unwrap_or("<unknown>".to_string());
-                let (hs_key_exchange_full, hs_key_exchange) = tls
-                    .negotiated_key_exchange_group()
-                    .map(|k| {
-                        (
-                            format!("{k:?}"),
-                            format!("{}", k.name().as_str().unwrap_or("<bad group>")),
-                        )
-                    })
-                    .unwrap_or(("<unknown>".to_string(), "<unknown>".to_string()));
-                FRONTEND_HANDSHAKES
-                    .with_label_values(&[
-                        hs_sni,
-                        &hs_version,
-                        &hs_kind,
-                        &hs_cipher,
-                        &hs_key_exchange,
-                    ])
-                    .inc();
-                debug!(
-                    "Handshake done using version {hs_version}, handshake kind {hs_kind}, cipher {hs_cipher}, kx {hs_key_exchange_full}"
-                );
-            }
+            record_frontend_handshake(&tls);
             // Enable initial TLS option.
             let ulp_name = b"tls\0";
             let rc = unsafe {
@@ -1495,46 +1489,43 @@ async fn route_and_connect(
     match clienthello {
         Ok(clienthello) => {
             debug!("id={id} ClientHello len={} bytes", clienthello.len());
-            match extract_sni(&clienthello)? {
-                Some(sni) => {
-                    tracing::Span::current().record("sni", sni.as_str());
-                    debug!("id={id} SNI: {sni:?}");
-                    for rule in &config.rules {
-                        if !rule.re.is_match(&sni) {
-                            continue;
-                        }
-                        trace!("id={id} SNI {sni} matched rule {rule:?}");
-                        match acl_action(&rule.acl, &peer) {
-                            protos::AclAction::Unspecified => {
-                                error!("Loaded config with ACL with unspecified action");
-                                return Err(anyhow!("unspecified ACL action"));
-                            }
-                            protos::AclAction::Continue => continue,
-                            protos::AclAction::Drop => {
-                                return Err(anyhow!("rejected by ACL to {sni} (rule {})", rule.re));
-                            }
-                            protos::AclAction::Accept => {}
-                        }
-                        SNI.with_label_values(&[&sni]).inc();
-                        return Ok(RoutedConnection {
-                            sni: Some(sni),
-                            backend: connect_or_handoff_backend_with_timeout(
-                                id,
-                                stream,
-                                bytes,
-                                &rule.backend,
-                                rule.timeout,
-                            )
-                            .await?,
-                            timeout: rule.timeout,
-                        });
+            if let Some(sni) = extract_sni(&clienthello)? {
+                tracing::Span::current().record("sni", sni.as_str());
+                debug!("id={id} SNI: {sni:?}");
+                for rule in &config.rules {
+                    if !rule.re.is_match(&sni) {
+                        continue;
                     }
-                    SNI.with_label_values(&[UNKNOWN_SNI]).inc();
+                    trace!("id={id} SNI {sni} matched rule {rule:?}");
+                    match acl_action(&rule.acl, &peer) {
+                        protos::AclAction::Unspecified => {
+                            error!("Loaded config with ACL with unspecified action");
+                            return Err(anyhow!("unspecified ACL action"));
+                        }
+                        protos::AclAction::Continue => continue,
+                        protos::AclAction::Drop => {
+                            return Err(anyhow!("rejected by ACL to {sni} (rule {})", rule.re));
+                        }
+                        protos::AclAction::Accept => {}
+                    }
+                    SNI.with_label_values(&[&sni]).inc();
+                    return Ok(RoutedConnection {
+                        sni: Some(sni),
+                        backend: connect_or_handoff_backend_with_timeout(
+                            id,
+                            stream,
+                            bytes,
+                            &rule.backend,
+                            rule.timeout,
+                        )
+                        .await?,
+                        timeout: rule.timeout,
+                    });
                 }
-                None => {
-                    SNI.with_label_values(&[MISSING_SNI]).inc();
-                    warn!("id={id} Failed to extract SNI");
-                }
+                SNI.with_label_values(&[UNKNOWN_SNI]).inc();
+            } else {
+                SNI.with_label_values(&[MISSING_SNI]).inc();
+                warn!("id={id} Failed to extract SNI");
             }
         }
         Err(e) => {
@@ -1590,7 +1581,7 @@ async fn handle_conn(
         let to = tokio::time::sleep(timeout);
         tokio::select! {
             res = fut => { res },
-            _ = to => {
+            () = to => {
                 Err(anyhow!("Connection to SNI {} timed out", routed.sni.unwrap_or("<no SNI>".to_string())))
             }
         }
@@ -1627,8 +1618,7 @@ impl IngressListener {
                 let (stream, initial_bytes) = recv_fd_over_uds(sock).await?;
                 let peer = stream
                     .peer_addr()
-                    .map(|p| p.to_string())
-                    .unwrap_or_else(|e| format!("<unknown: {e}>"));
+                    .map_or_else(|e| format!("<unknown: {e}>"), |p| p.to_string());
                 Ok(AcceptedConnection {
                     stream,
                     peer,
@@ -1749,7 +1739,7 @@ async fn mainloop(
                 debug!("id={id} Done");
             }
             .instrument(peer_span)
-            .await
+            .await;
         });
         id += 1;
     }
@@ -1922,8 +1912,8 @@ mod tests {
             );
             let mut invalid = Vec::new();
             for (cert, key) in [
-                ("".to_owned(), options.key_file.clone()),
-                (options.cert_file.clone(), "".to_owned()),
+                (String::new(), options.key_file.clone()),
+                (options.cert_file.clone(), String::new()),
                 (
                     directory
                         .path()
@@ -2179,7 +2169,7 @@ mod tests {
                 };
                 let receive = async {
                     let (mut handed_stream, initial) = recv_fd_over_uds(&receiver).await?;
-                    assert!(initial.is_empty());
+                    assert_eq!(initial, b"");
                     let mut received = vec![0; payload.len()];
                     handed_stream.read_exact(&mut received).await?;
                     assert_eq!(received, payload);
@@ -2189,7 +2179,7 @@ mod tests {
                 Ok::<_, anyhow::Error>(())
             })
             .await;
-            if result.is_err() || result.as_ref().is_ok_and(|result| result.is_err()) {
+            if result.is_err() || result.as_ref().is_ok_and(std::result::Result::is_err) {
                 task.abort();
             }
             result??;
@@ -2215,7 +2205,7 @@ mod tests {
                     client.write_tls(&mut flight)?;
                 }
                 process_buffered_tls_records(&mut server, &flight, &mut plaintext)?;
-                assert!(plaintext.is_empty());
+                assert_eq!(plaintext, b"");
                 flight.clear();
                 while server.wants_write() {
                     server.write_tls(&mut flight)?;
@@ -2329,14 +2319,14 @@ mod tests {
     #[test]
     fn config_loads_handshake_timeout() -> Result<()> {
         let config = make_config(
-            r#"
+            r"
 default: <
         backend: <
             null: <>
         >
 >
 handshake_timeout_ms: 1234
-"#,
+",
         )?;
         assert_eq!(
             config.handshake_timeout,
@@ -2717,7 +2707,7 @@ handshake_timeout_ms: 1234
             };
             match &mut selected.backend {
                 Backend::Proxy { frontend_tls, .. } => {
-                    *frontend_tls = Some(Arc::new(server_config))
+                    *frontend_tls = Some(Arc::new(server_config));
                 }
                 _ => unreachable!(),
             }
@@ -2828,7 +2818,7 @@ handshake_timeout_ms: 1234
                                 connector.connect("localhost".try_into()?, client).await?;
                             let mut upstream = if pass {
                                 let (stream, initial) = recv_fd_over_uds(&receiver).await?;
-                                assert!(initial.is_empty());
+                                assert_eq!(initial, b"");
                                 (&mut task).await??;
                                 stream
                             } else {
@@ -2851,7 +2841,7 @@ handshake_timeout_ms: 1234
                         Ok::<(), anyhow::Error>(())
                     })
                     .await;
-                    if result.is_err() || result.as_ref().is_ok_and(|r| r.is_err()) {
+                    if result.is_err() || result.as_ref().is_ok_and(std::result::Result::is_err) {
                         task.abort();
                     }
                     result??;
@@ -2898,12 +2888,6 @@ handshake_timeout_ms: 1234
 
     #[tokio::test]
     async fn accept_backoff_survives_cancellation_and_recovers() -> Result<()> {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let mut client = tokio::net::TcpStream::connect(listener.local_addr()?).await?;
-        let mut backoff = AcceptBackoff::default();
-        let mut attempts = 0;
-        // Cancel the accept future while backing off, as SIGHUP does. The
-        // deadline and exponential delay must survive that cancellation.
         async fn cancel_pending(future: impl std::future::Future) {
             tokio::pin!(future);
             std::future::poll_fn(|cx| {
@@ -2912,6 +2896,12 @@ handshake_timeout_ms: 1234
             })
             .await;
         }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let mut client = tokio::net::TcpStream::connect(listener.local_addr()?).await?;
+        let mut backoff = AcceptBackoff::default();
+        let mut attempts = 0;
+        // Cancel the accept future while backing off, as SIGHUP does. The
+        // deadline and exponential delay must survive that cancellation.
         cancel_pending(backoff.accept(|| {
             attempts += 1;
             std::future::ready(if attempts == 1 {
@@ -2969,7 +2959,7 @@ handshake_timeout_ms: 1234
         let listener = tokio::net::TcpListener::bind("[::1]:0".parse::<SocketAddr>()?).await?;
         let listener_port = listener.local_addr()?.port();
         let config = make_config(&format!(
-            r#"
+            r"
         max_lifetime_ms: {}
         handshake_timeout_ms: 50
         default: <
@@ -2977,7 +2967,7 @@ handshake_timeout_ms: 1234
                 null: <>
             >
         >
-        "#,
+        ",
             MAX_TEST_CONNECTION_TIME.as_millis()
         ))?;
         let _main =
@@ -2995,7 +2985,7 @@ handshake_timeout_ms: 1234
     }
 
     #[test]
-    fn default_cant_have_regex() -> Result<()> {
+    fn default_cant_have_regex() {
         let c = make_config(
             r#"
 default: <
@@ -3007,11 +2997,10 @@ default: <
 "#,
         );
         assert!(c.is_err(), "Got config: {c:?}");
-        Ok(())
     }
 
     #[test]
-    fn default_cant_have_regex_even_empty() -> Result<()> {
+    fn default_cant_have_regex_even_empty() {
         let c = make_config(
             r#"
 default: <
@@ -3023,7 +3012,6 @@ default: <
 "#,
         );
         assert!(c.is_err(), "Got config: {c:?}");
-        Ok(())
     }
 
     #[tokio::test]
@@ -3101,7 +3089,9 @@ default: <
             let rule = protos::Rule {
                 regex: Some(pattern.into()),
                 backend: Some(protos::Backend {
-                    backend_type: Some(protos::backend::BackendType::Null(Default::default())),
+                    backend_type: Some(protos::backend::BackendType::Null(
+                        protos::backend::Null::default(),
+                    )),
                     ..Default::default()
                 }),
                 ..Default::default()

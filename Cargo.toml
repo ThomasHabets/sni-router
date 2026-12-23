@@ -34,7 +34,6 @@ rustls = { version = "0.23.40", features = ["prefer-post-quantum"] }
 rustls-native-certs = "0.8.4"
 serde = { version = "1.0.228", features = ["derive"] }
 socket2 = "0.6.3"
-stderrlog = "0.6.0"
 tokio = { version = "1.52.3", features = ["rt-multi-thread", "net", "macros", "time", "signal"] }
 tokio-rustls = "0.26.4"
 tracing = "0.1.44"

@@ -23,11 +23,11 @@ impl<T: Send + 'static> Loader<T> {
                 while pending.blocking_recv().is_some() {
                     let start = Instant::now();
                     let result = load(&filename);
-                    let elapsed_ms = start.elapsed().as_millis() as u64;
+                    let elapsed_ms = start.elapsed().as_millis();
                     match &result {
                         Ok(_) => info!(elapsed_ms, "Loaded config {filename:?}"),
                         Err(e) if initial => {
-                            error!(elapsed_ms, "Failed to load config {filename:?}: {e:#}")
+                            error!(elapsed_ms, "Failed to load config {filename:?}: {e:#}");
                         }
                         Err(e) => error!(
                             elapsed_ms,

@@ -127,8 +127,8 @@ impl SendQueue {
     fn enqueue(&self, packet: &[u8], destination: Option<SocketAddr>) -> Result<bool> {
         let permit = match self.sender.try_reserve() {
             Ok(permit) => permit,
-            Err(mpsc::error::TrySendError::Full(_)) => return Ok(false),
-            Err(mpsc::error::TrySendError::Closed(_)) => anyhow::bail!("UDP writer stopped"),
+            Err(mpsc::error::TrySendError::Full(())) => return Ok(false),
+            Err(mpsc::error::TrySendError::Closed(())) => anyhow::bail!("UDP writer stopped"),
         };
         let charge = packet.len() + 1;
         let previous = self.pending_bytes.fetch_add(charge, Ordering::AcqRel);
@@ -152,7 +152,7 @@ impl Drop for SendQueue {
 
 /// Send immediately without allocating, or queue on backpressure without waiting.
 ///
-/// The socket is nonblocking. Using SockRef here attempts the syscall even when
+/// The socket is nonblocking. Using `SockRef` here attempts the syscall even when
 /// Tokio has not yet observed write readiness for a newly connected socket.
 pub(crate) fn send_or_queue(
     socket: &Arc<UdpSocket>,

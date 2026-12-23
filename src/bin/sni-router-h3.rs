@@ -1,7 +1,7 @@
 //! HTTP/3 SNI router.
 //!
 //! This is a UDP proxy for QUIC/HTTP/3. It decrypts QUIC v1 Initial packets
-//! using the public Initial secrets, extracts the TLS ClientHello SNI from
+//! using the public Initial secrets, extracts the TLS `ClientHello` SNI from
 //! CRYPTO frames, then forwards the original UDP datagrams unchanged to the
 //! selected backend. Later datagrams are routed by learned QUIC connection IDs.
 
@@ -42,6 +42,12 @@ use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
 use tracing::{debug, error, info, trace, warn};
 
+// Prost derives these identifiers and method signatures from the wire schema.
+#[allow(
+    clippy::struct_field_names,
+    clippy::trivially_copy_pass_by_ref,
+    clippy::doc_markdown
+)]
 mod protos {
     include!(concat!(env!("OUT_DIR"), "/sni_router.rs"));
 }
@@ -76,29 +82,29 @@ fn positive_usize(value: &str) -> std::result::Result<usize, String> {
 #[derive(Clone, Debug, clap::Args)]
 struct Limits {
     /// Maximum retained backend paths (each currently owns a UDP socket).
-    #[arg(long, default_value_t = 1024, value_parser = positive_usize)]
-    max_paths: usize,
+    #[arg(long = "max-paths", default_value_t = 1024, value_parser = positive_usize)]
+    paths: usize,
 
-    /// Maximum simultaneous ClientHello reassemblies.
-    #[arg(long, default_value_t = 1024, value_parser = positive_usize)]
-    max_pending_handshakes: usize,
+    /// Maximum simultaneous `ClientHello` reassemblies.
+    #[arg(long = "max-pending-handshakes", default_value_t = 1024, value_parser = positive_usize)]
+    pending_handshakes: usize,
 
     /// Maximum total buffered Initial datagram bytes across pending handshakes.
-    #[arg(long, default_value_t = 16 * 1024 * 1024, value_parser = positive_usize)]
-    max_pending_bytes: usize,
+    #[arg(long = "max-pending-bytes", default_value_t = 16 * 1024 * 1024, value_parser = positive_usize)]
+    pending_bytes: usize,
 
     /// Maximum retained connection IDs per backend path.
-    #[arg(long, default_value_t = 64, value_parser = positive_usize)]
-    max_cids_per_path: usize,
+    #[arg(long = "max-cids-per-path", default_value_t = 64, value_parser = positive_usize)]
+    cids_per_path: usize,
 }
 
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            max_paths: 1024,
-            max_pending_handshakes: 1024,
-            max_pending_bytes: 16 * 1024 * 1024,
-            max_cids_per_path: 64,
+            paths: 1024,
+            pending_handshakes: 1024,
+            pending_bytes: 16 * 1024 * 1024,
+            cids_per_path: 64,
         }
     }
 }
@@ -127,7 +133,7 @@ struct Opt {
     #[arg(long, short)]
     config: String,
 
-    /// Prometheus push gateway url. E.g. http://localhost:9091.
+    /// Prometheus push gateway url. E.g. <http://localhost:9091>.
     #[arg(long)]
     prometheus: Option<String>,
 
@@ -298,8 +304,7 @@ async fn load_config(filename: &str) -> Result<Config> {
         .get_message_by_name("sni_router.SNIConfig")
         .ok_or_else(|| anyhow!("Unable to reflect SNIConfig"))?;
     let cwd = std::env::current_dir()
-        .map(|c| c.display().to_string())
-        .unwrap_or_else(|_| "<unknown>".to_string());
+        .map_or_else(|_| "<unknown>".to_string(), |c| c.display().to_string());
     let txt = std::fs::read_to_string(filename)
         .with_context(|| format!("opening {filename:?} from cwd {cwd:?}"))?;
     let dyn_msg = prost_reflect::DynamicMessage::parse_text_format(md, &txt)?;
@@ -374,11 +379,9 @@ fn peer_ip_v6(peer: SocketAddr) -> Ipv6Addr {
 
 fn normalize_socket_addr(addr: SocketAddr) -> SocketAddr {
     match addr {
-        SocketAddr::V6(v6) => v6
-            .ip()
-            .to_ipv4_mapped()
-            .map(|ip| SocketAddr::new(IpAddr::V4(ip), v6.port()))
-            .unwrap_or(SocketAddr::V6(v6)),
+        SocketAddr::V6(v6) => v6.ip().to_ipv4_mapped().map_or(SocketAddr::V6(v6), |ip| {
+            SocketAddr::new(IpAddr::V4(ip), v6.port())
+        }),
         SocketAddr::V4(_) => addr,
     }
 }
@@ -455,7 +458,7 @@ fn min_timeout(a: Option<Duration>, b: Option<Duration>) -> Option<Duration> {
     }
 }
 
-/// Extract SNI host_name from a TLS ClientHello handshake message.
+/// Extract SNI `host_name` from a TLS `ClientHello` handshake message.
 fn extract_tls_sni(clienthello: &[u8]) -> Result<Option<String>> {
     if clienthello.len() < 4 {
         bail!("ClientHello too short for handshake header");
@@ -808,8 +811,7 @@ fn read_crypto_frames(payload: &[u8]) -> Result<Vec<(u64, &[u8])>> {
     while i < payload.len() {
         let frame_type = read_varint(payload, &mut i)?;
         match frame_type {
-            0x00 => {}
-            0x01 => {}
+            0x00 | 0x01 => {}
             0x02 | 0x03 => {
                 skip_ack_frame(payload, &mut i, frame_type == 0x03)?;
             }
@@ -1043,8 +1045,12 @@ impl Router {
     fn remove_pending(&mut self, key: &(SocketAddr, Vec<u8>)) -> Option<PendingConnection> {
         let pending = self.pending.remove(key)?;
         self.pending_bytes -= pending.buffered_bytes;
-        self.metrics.pending_bytes.set(self.pending_bytes as i64);
-        self.metrics.pending.set(self.pending.len() as i64);
+        self.metrics
+            .pending_bytes
+            .set(i64::try_from(self.pending_bytes).unwrap_or(i64::MAX));
+        self.metrics
+            .pending
+            .set(i64::try_from(self.pending.len()).unwrap_or(i64::MAX));
         Some(pending)
     }
 
@@ -1084,7 +1090,7 @@ impl Router {
                     protos::AclAction::Unspecified => {
                         return Err(anyhow!("unspecified ACL action"));
                     }
-                    protos::AclAction::Continue => continue,
+                    protos::AclAction::Continue => {}
                     protos::AclAction::Drop => {
                         return Ok(Route {
                             backend: Backend::Null,
@@ -1149,9 +1155,7 @@ impl Router {
                     self.metrics.dropped("expired", 1);
                     return Ok(());
                 }
-                return self
-                    .forward_established_client_datagram(id, peer, packet, None)
-                    .await;
+                return self.forward_established_client_datagram(id, peer, packet, None);
             }
             let mut pending = PendingConnection::new(peer, Vec::new(), Instant::now());
             pending.push_datagram(packet.to_vec())?;
@@ -1179,7 +1183,6 @@ impl Router {
         };
         if socket_addrs_equal(peer, conn.client_addr) {
             self.forward_established_client_datagram(conn_id, peer, packet, long)
-                .await
         } else {
             self.metrics.dropped("unexpected_peer", 1);
             debug!(
@@ -1213,7 +1216,7 @@ impl Router {
         Some(id)
     }
 
-    async fn forward_by_peer_affinity(
+    fn forward_by_peer_affinity(
         &mut self,
         peer: SocketAddr,
         packet: &[u8],
@@ -1235,7 +1238,6 @@ impl Router {
         }
         debug!("forwarding datagram by peer affinity peer={peer} connection id={id}");
         self.forward_established_client_datagram(id, peer, packet, long)
-            .await
     }
 
     fn packet_connection_id(
@@ -1251,13 +1253,28 @@ impl Router {
         Ok((long, conn_id))
     }
 
-    async fn forward_established_backend_datagram(
+    fn handle_backend_datagram(
         &mut self,
         sockets: &mut ProxySockets,
-        conn_id: usize,
-        packet: Packet,
-        long: Option<LongPacketCids>,
+        datagram: BackendDatagram,
     ) -> Result<()> {
+        self.metrics.backend.received(datagram.packet.len());
+        let long = match parse_long_packet_cids(&datagram.packet) {
+            Ok(long) => long,
+            Err(e) => {
+                self.metrics.dropped("malformed_backend", 1);
+                debug!(
+                    "dropping backend datagram for connection id={} with malformed QUIC header: {e}",
+                    datagram.conn_id
+                );
+                return Ok(());
+            }
+        };
+        trace!(
+            "Got backend packet for connection id={} with CIDS {long:?}",
+            datagram.conn_id
+        );
+        let BackendDatagram { conn_id, packet } = datagram;
         let retry_key_dcid = long
             .as_ref()
             .filter(|long| {
@@ -1291,31 +1308,6 @@ impl Router {
         Ok(())
     }
 
-    async fn handle_backend_datagram(
-        &mut self,
-        sockets: &mut ProxySockets,
-        datagram: BackendDatagram,
-    ) -> Result<()> {
-        self.metrics.backend.received(datagram.packet.len());
-        let long = match parse_long_packet_cids(&datagram.packet) {
-            Ok(long) => long,
-            Err(e) => {
-                self.metrics.dropped("malformed_backend", 1);
-                debug!(
-                    "dropping backend datagram for connection id={} with malformed QUIC header: {e}",
-                    datagram.conn_id
-                );
-                return Ok(());
-            }
-        };
-        trace!(
-            "Got backend packet for connection id={} with CIDS {long:?}",
-            datagram.conn_id
-        );
-        self.forward_established_backend_datagram(sockets, datagram.conn_id, datagram.packet, long)
-            .await
-    }
-
     async fn handle_unrouted_client_datagram(
         &mut self,
         peer: SocketAddr,
@@ -1324,9 +1316,7 @@ impl Router {
         backend_events: &tokio::sync::mpsc::Sender<BackendDatagram>,
     ) -> Result<()> {
         let Some(long) = long else {
-            return self
-                .forward_by_peer_affinity(peer, packet, None, false)
-                .await;
+            return self.forward_by_peer_affinity(peer, packet, None, false);
         };
         if long.version == QUIC_VERSION_1
             && matches!(
@@ -1334,9 +1324,7 @@ impl Router {
                 QUIC_PACKET_TYPE_HANDSHAKE | QUIC_PACKET_TYPE_ZERO_RTT
             )
         {
-            return self
-                .forward_by_peer_affinity(peer, packet, Some(long), false)
-                .await;
+            return self.forward_by_peer_affinity(peer, packet, Some(long), false);
         }
         if long.version != QUIC_VERSION_1 || long.packet_type != QUIC_PACKET_TYPE_INITIAL {
             self.metrics.dropped("unsupported_packet", 1);
@@ -1351,11 +1339,20 @@ impl Router {
             Ok(decrypted) => decrypted,
             Err(e) => {
                 debug!("Initial from {peer} did not decrypt as a new connection: {e}");
-                return self
-                    .forward_by_peer_affinity(peer, packet, Some(long), true)
-                    .await;
+                return self.forward_by_peer_affinity(peer, packet, Some(long), true);
             }
         };
+        self.handle_initial(peer, packet, decrypted, backend_events)
+            .await
+    }
+
+    async fn handle_initial(
+        &mut self,
+        peer: SocketAddr,
+        packet: &[u8],
+        decrypted: DecryptedInitial,
+        backend_events: &tokio::sync::mpsc::Sender<BackendDatagram>,
+    ) -> Result<()> {
         let crypto_frames = match read_crypto_frames(&decrypted.payload) {
             Ok(frames) => frames,
             Err(e) => {
@@ -1371,7 +1368,7 @@ impl Router {
             .get(&pending_key)
             .map_or(0, |pending| pending.datagrams.len());
         if !self.pending.contains_key(&pending_key)
-            && self.pending.len() >= self.limits.max_pending_handshakes
+            && self.pending.len() >= self.limits.pending_handshakes
         {
             self.metrics.dropped("pending_handshake_limit", 1);
             return Ok(());
@@ -1379,7 +1376,7 @@ impl Router {
         if self
             .pending_bytes
             .checked_add(packet.len())
-            .is_none_or(|bytes| bytes > self.limits.max_pending_bytes)
+            .is_none_or(|bytes| bytes > self.limits.pending_bytes)
         {
             self.metrics.dropped("pending_bytes_limit", 1);
             return Ok(());
@@ -1395,7 +1392,9 @@ impl Router {
                 .push_datagram(packet.to_vec())
                 .map_err(|_| "pending_handshake_limit")?;
             self.pending_bytes += packet.len();
-            self.metrics.pending_bytes.set(self.pending_bytes as i64);
+            self.metrics
+                .pending_bytes
+                .set(i64::try_from(self.pending_bytes).unwrap_or(i64::MAX));
             pending.last_seen = now;
             if !decrypted.scid.is_empty() {
                 pending.client_cids.insert(decrypted.scid);
@@ -1443,7 +1442,7 @@ impl Router {
             .await
     }
 
-    async fn forward_established_client_datagram(
+    fn forward_established_client_datagram(
         &mut self,
         conn_id: usize,
         peer: SocketAddr,
@@ -1466,6 +1465,80 @@ impl Router {
         }
         if let Some(cid) = new_cid {
             self.add_cid_route(conn_id, cid);
+        }
+        Ok(())
+    }
+
+    fn check_registration(
+        &self,
+        pending: &PendingConnection,
+        existing_id: Option<usize>,
+        conn_id: usize,
+    ) -> Option<HashSet<Vec<u8>>> {
+        // Reject the entire registration before creating a socket, forwarding
+        // buffered datagrams, or partially inserting any of its CIDs.
+        for cid in std::iter::once(&pending.initial_dcid).chain(pending.client_cids.iter()) {
+            if let Some(owner) = self.cid_routes.get(cid)
+                && *owner != conn_id
+            {
+                debug!(
+                    "rejecting QUIC CID registration for connection id={conn_id}: owned by id={owner}"
+                );
+                self.metrics
+                    .dropped("cid_collision", pending.datagrams.len());
+                return None;
+            }
+        }
+        let requested_cids: HashSet<_> = std::iter::once(&pending.initial_dcid)
+            .chain(pending.client_cids.iter())
+            .filter(|cid| !cid.is_empty())
+            .cloned()
+            .collect();
+        let retained = existing_id.map(|id| &self.connections[&id].cids);
+        let additional = requested_cids
+            .iter()
+            .filter(|cid| retained.is_none_or(|old| !old.contains(*cid)))
+            .count();
+        if retained.map_or(0, HashSet::len).saturating_add(additional) > self.limits.cids_per_path {
+            self.metrics.cid_limit.inc();
+            self.metrics.dropped("cid_limit", pending.datagrams.len());
+            return None;
+        }
+        if existing_id.is_none() && self.connections.len() >= self.limits.paths {
+            self.metrics.dropped("path_limit", pending.datagrams.len());
+            return None;
+        }
+        Some(requested_cids)
+    }
+
+    fn flush_existing_path(
+        &mut self,
+        id: usize,
+        pending: PendingConnection,
+        timeout: Option<Duration>,
+    ) -> Result<()> {
+        let now = Instant::now();
+        let conn = self.connections.get_mut(&id).expect("indexed QUIC-LB path");
+        if conn.expired(now, self.idle_timeout) {
+            self.metrics.dropped("expired", pending.datagrams.len());
+            return Ok(());
+        }
+        if let Some(timeout) = timeout {
+            let deadline = now + timeout;
+            conn.deadline = Some(conn.deadline.map_or(deadline, |old| old.min(deadline)));
+        }
+        for datagram in &pending.datagrams {
+            send_or_queue(
+                &conn.backend_socket,
+                &mut conn.backend_writer,
+                datagram,
+                None,
+            )?;
+        }
+        conn.last_seen = now;
+        self.add_cid_route(id, pending.initial_dcid);
+        for cid in pending.client_cids {
+            self.add_cid_route(id, cid);
         }
         Ok(())
     }
@@ -1501,66 +1574,11 @@ impl Router {
             .then(|| self.lb_paths.get(&path_key).copied())
             .flatten();
         let conn_id = existing_id.unwrap_or(self.next_connection_id);
-        // Reject the entire registration before creating a socket, forwarding
-        // buffered datagrams, or partially inserting any of its CIDs.
-        for cid in std::iter::once(&pending.initial_dcid).chain(pending.client_cids.iter()) {
-            if let Some(owner) = self.cid_routes.get(cid)
-                && *owner != conn_id
-            {
-                debug!(
-                    "rejecting QUIC CID registration for connection id={conn_id}: owned by id={owner}"
-                );
-                self.metrics
-                    .dropped("cid_collision", pending.datagrams.len());
-                return Ok(());
-            }
-        }
-        let requested_cids: HashSet<_> = std::iter::once(&pending.initial_dcid)
-            .chain(pending.client_cids.iter())
-            .filter(|cid| !cid.is_empty())
-            .cloned()
-            .collect();
-        let retained = existing_id.map(|id| &self.connections[&id].cids);
-        let additional = requested_cids
-            .iter()
-            .filter(|cid| retained.is_none_or(|old| !old.contains(*cid)))
-            .count();
-        if retained.map_or(0, HashSet::len).saturating_add(additional)
-            > self.limits.max_cids_per_path
-        {
-            self.metrics.cid_limit.inc();
-            self.metrics.dropped("cid_limit", pending.datagrams.len());
+        let Some(requested_cids) = self.check_registration(&pending, existing_id, conn_id) else {
             return Ok(());
-        }
-        if existing_id.is_none() && self.connections.len() >= self.limits.max_paths {
-            self.metrics.dropped("path_limit", pending.datagrams.len());
-            return Ok(());
-        }
+        };
         if let Some(id) = existing_id {
-            let now = Instant::now();
-            let conn = self.connections.get_mut(&id).expect("indexed QUIC-LB path");
-            if conn.expired(now, self.idle_timeout) {
-                self.metrics.dropped("expired", pending.datagrams.len());
-                return Ok(());
-            }
-            if let Some(timeout) = route.timeout {
-                let deadline = now + timeout;
-                conn.deadline = Some(conn.deadline.map_or(deadline, |old| old.min(deadline)));
-            }
-            for datagram in &pending.datagrams {
-                send_or_queue(
-                    &conn.backend_socket,
-                    &mut conn.backend_writer,
-                    datagram,
-                    None,
-                )?;
-            }
-            conn.last_seen = now;
-            self.add_cid_route(id, pending.initial_dcid);
-            for cid in pending.client_cids {
-                self.add_cid_route(id, cid);
-            }
-            return Ok(());
+            return self.flush_existing_path(id, pending, route.timeout);
         }
         self.next_connection_id += 1;
         let now = Instant::now();
@@ -1568,8 +1586,7 @@ impl Router {
         let backend_socket = Arc::new(connect_backend_socket(addr).await?);
         let backend_socket_addr = backend_socket
             .local_addr()
-            .map(|addr| addr.to_string())
-            .unwrap_or_else(|e| format!("<unknown: {e}>"));
+            .map_or_else(|e| format!("<unknown: {e}>"), |addr| addr.to_string());
         let backend_task = spawn_backend_reader(
             conn_id,
             backend_socket.clone(),
@@ -1627,7 +1644,7 @@ impl Router {
             if conn.cids.contains(&cid) {
                 return;
             }
-            if conn.cids.len() >= self.limits.max_cids_per_path {
+            if conn.cids.len() >= self.limits.cids_per_path {
                 self.metrics.cid_limit.inc();
                 return;
             }
@@ -1701,8 +1718,12 @@ impl Router {
             }
             keep
         });
-        self.metrics.pending.set(self.pending.len() as i64);
-        self.metrics.pending_bytes.set(self.pending_bytes as i64);
+        self.metrics
+            .pending
+            .set(i64::try_from(self.pending.len()).unwrap_or(i64::MAX));
+        self.metrics
+            .pending_bytes
+            .set(i64::try_from(self.pending_bytes).unwrap_or(i64::MAX));
     }
 }
 
@@ -1786,7 +1807,7 @@ async fn mainloop(
                 let Some(datagram) = datagram else {
                     return Err(anyhow!("backend datagram channel closed"));
                 };
-                if let Err(e) = router.handle_backend_datagram(&mut sockets, datagram).await {
+                if let Err(e) = router.handle_backend_datagram(&mut sockets, datagram) {
                     router.metrics.errors.with_label_values(&["backend"]).inc();
                     warn!("handling backend UDP datagram: {e:#}");
                 }
@@ -1865,18 +1886,18 @@ mod tests {
     #[test]
     fn resource_limit_flags_require_positive_values() -> Result<()> {
         let defaults = Opt::try_parse_from(["sni-router-h3", "-c", "h3.conf"])?;
-        assert_eq!(defaults.limits.max_paths, Limits::default().max_paths);
+        assert_eq!(defaults.limits.paths, Limits::default().paths);
         assert_eq!(
-            defaults.limits.max_pending_handshakes,
-            Limits::default().max_pending_handshakes
+            defaults.limits.pending_handshakes,
+            Limits::default().pending_handshakes
         );
         assert_eq!(
-            defaults.limits.max_pending_bytes,
-            Limits::default().max_pending_bytes
+            defaults.limits.pending_bytes,
+            Limits::default().pending_bytes
         );
         assert_eq!(
-            defaults.limits.max_cids_per_path,
-            Limits::default().max_cids_per_path
+            defaults.limits.cids_per_path,
+            Limits::default().cids_per_path
         );
         for flag in [
             "--max-paths",
@@ -1887,10 +1908,10 @@ mod tests {
             let parsed = Opt::try_parse_from(["sni-router-h3", "-c", "h3.conf", flag, "1"])?;
             assert!(
                 [
-                    parsed.limits.max_paths,
-                    parsed.limits.max_pending_handshakes,
-                    parsed.limits.max_pending_bytes,
-                    parsed.limits.max_cids_per_path
+                    parsed.limits.paths,
+                    parsed.limits.pending_handshakes,
+                    parsed.limits.pending_bytes,
+                    parsed.limits.cids_per_path
                 ]
                 .contains(&1)
             );
@@ -1908,7 +1929,7 @@ mod tests {
     -> Result<()> {
         let config = make_config("default: < backend: < null: <> > >").await?;
         let mut router = Router::new(Arc::new(config), Duration::from_secs(60));
-        router.limits.max_pending_handshakes = 1;
+        router.limits.pending_handshakes = 1;
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
         let peer = "127.0.0.1:40001".parse()?;
         let other = "127.0.0.1:40002".parse()?;
@@ -1932,8 +1953,8 @@ mod tests {
             1
         );
 
-        router.limits.max_pending_handshakes = 2;
-        router.limits.max_pending_bytes = first.len();
+        router.limits.pending_handshakes = 2;
+        router.limits.pending_bytes = first.len();
         router.handle_datagram(other, &second, &tx).await?;
         let last_seen = router.pending[&key].last_seen;
         let suffix = protected_initial_packet(
@@ -1945,7 +1966,10 @@ mod tests {
         assert_eq!(router.pending[&key].last_seen, last_seen);
         assert_eq!(router.pending[&key].client_cids.len(), 1);
         assert_eq!(router.pending_bytes, first.len());
-        assert_eq!(router.metrics.pending_bytes.get(), first.len() as i64);
+        assert_eq!(
+            router.metrics.pending_bytes.get(),
+            i64::try_from(first.len()).unwrap_or(i64::MAX)
+        );
         assert_eq!(
             router
                 .metrics
@@ -1955,14 +1979,14 @@ mod tests {
             2
         );
 
-        router.limits.max_pending_bytes = first.len() + suffix.len();
+        router.limits.pending_bytes = first.len() + suffix.len();
         router.handle_datagram(peer, &suffix, &tx).await?;
         assert!(router.pending.is_empty());
         assert_eq!(router.pending_bytes, 0);
         assert_eq!(router.metrics.pending_bytes.get(), 0);
         router.handle_datagram(other, &second, &tx).await?;
         router.pending.values_mut().next().unwrap().created =
-            Instant::now() - Duration::from_secs(61);
+            Instant::now().checked_sub(Duration::from_secs(61)).unwrap();
         router.cleanup();
         assert!(router.pending.is_empty());
         assert_eq!(router.pending_bytes, 0);
@@ -2034,7 +2058,7 @@ mod tests {
         let peer = "127.0.0.1:40001".parse()?;
         let other = "127.0.0.1:40002".parse()?;
         let (mut router, backend) = peer_fixture(peer).await?;
-        router.limits.max_paths = 1;
+        router.limits.paths = 1;
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
         let initial = protected_initial_packet(
             b"another1",
@@ -2074,7 +2098,7 @@ mod tests {
         let client = UdpSocket::bind("127.0.0.1:0").await?;
         let peer = client.local_addr()?;
         let (mut router, backend) = peer_fixture(peer).await?;
-        router.limits.max_cids_per_path = 2;
+        router.limits.cids_per_path = 2;
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
         for scid in [b"client01".as_slice(), b"client02", b"client01"] {
             let packet = long_packet_with_cids(b"original", scid);
@@ -2089,15 +2113,13 @@ mod tests {
         }
         let mut sockets = ProxySockets::new("127.0.0.1:0".parse()?)?;
         let reply = long_packet_with_cids(b"", b"server01");
-        router
-            .handle_backend_datagram(
-                &mut sockets,
-                BackendDatagram {
-                    conn_id: 0,
-                    packet: router.packet_pool.copy_packet(&reply),
-                },
-            )
-            .await?;
+        router.handle_backend_datagram(
+            &mut sockets,
+            BackendDatagram {
+                conn_id: 0,
+                packet: router.packet_pool.copy_packet(&reply),
+            },
+        )?;
         assert_eq!(receive_backend_packet(&client).await?, reply);
         assert_eq!(router.connections[&0].cids.len(), 2);
         assert_eq!(router.cid_routes.get(b"original"), Some(&0));
@@ -2124,8 +2146,8 @@ mod tests {
             servers: HashMap::from([(123, addr)]),
         });
         let mut router = Router::new(Arc::new(config), Duration::from_secs(60));
-        router.limits.max_paths = 1;
-        router.limits.max_cids_per_path = 1;
+        router.limits.paths = 1;
+        router.limits.cids_per_path = 1;
         let peer = "127.0.0.1:40001".parse()?;
         let other = "127.0.0.1:40002".parse()?;
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
@@ -2135,7 +2157,7 @@ mod tests {
         assert_backend_empty(&backend);
         assert!(router.connections.is_empty());
         assert_eq!(router.next_connection_id, 0);
-        router.limits.max_cids_per_path = 3;
+        router.limits.cids_per_path = 3;
         router.handle_datagram(peer, &first, &tx).await?;
         assert_eq!(receive_backend_packet(&backend).await?, first);
         let second = protected_initial_packet(b"initial2", b"client01", &hello);
@@ -2229,6 +2251,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(clippy::too_many_lines, reason = "one end-to-end metrics scenario")]
     async fn metrics_track_routing_traffic_drops_and_expiry() -> Result<()> {
         let backend = UdpSocket::bind("127.0.0.1:0").await?;
         let config = make_config(&format!(
@@ -2297,15 +2320,13 @@ mod tests {
 
         let mut sockets = ProxySockets::new("127.0.0.1:0".parse()?)?;
         let malformed = router.packet_pool.copy_packet(&[0x80]);
-        router
-            .handle_backend_datagram(
-                &mut sockets,
-                BackendDatagram {
-                    conn_id: 0,
-                    packet: malformed,
-                },
-            )
-            .await?;
+        router.handle_backend_datagram(
+            &mut sockets,
+            BackendDatagram {
+                conn_id: 0,
+                packet: malformed,
+            },
+        )?;
         assert_eq!(router.metrics.backend.datagrams.get(), 1);
         assert_eq!(router.metrics.backend.bytes.get(), 1);
         assert_eq!(
@@ -2318,7 +2339,7 @@ mod tests {
         );
 
         router.connections.get_mut(&0).unwrap().last_seen =
-            Instant::now() - Duration::from_secs(61);
+            Instant::now().checked_sub(Duration::from_secs(61)).unwrap();
         router.cleanup();
         assert_eq!(router.metrics.active_paths.get(), 0);
         assert_eq!(router.metrics.paths.get(), 1);
@@ -2327,7 +2348,7 @@ mod tests {
         router.handle_datagram(peer, &incomplete, &tx).await?;
         assert_eq!(router.metrics.pending.get(), 1);
         router.pending.values_mut().next().unwrap().created =
-            Instant::now() - Duration::from_secs(61);
+            Instant::now().checked_sub(Duration::from_secs(61)).unwrap();
         router.cleanup();
         assert_eq!(router.metrics.pending.get(), 0);
         assert_eq!(
@@ -2782,7 +2803,7 @@ mod tests {
         router.handle_datagram(peer, &packet, &tx).await?;
         assert_eq!(receive_backend_packet(&backend).await?, packet);
         router.connections.get_mut(&1).unwrap().last_seen =
-            Instant::now() - Duration::from_secs(61);
+            Instant::now().checked_sub(Duration::from_secs(61)).unwrap();
         let last_seen = router.connections[&1].last_seen;
         router.handle_datagram(peer, &packet, &tx).await?;
         assert_backend_empty(&backend);
@@ -2855,15 +2876,13 @@ mod tests {
             assert_eq!(receive_backend_packet(&backend).await?, packet);
             let mut sockets = ProxySockets::new("127.0.0.1:0".parse()?)?;
             let reply = long_packet_with_cids(b"client02", b"original");
-            router
-                .handle_backend_datagram(
-                    &mut sockets,
-                    BackendDatagram {
-                        conn_id: 1,
-                        packet: router.packet_pool.copy_packet(&reply),
-                    },
-                )
-                .await?;
+            router.handle_backend_datagram(
+                &mut sockets,
+                BackendDatagram {
+                    conn_id: 1,
+                    packet: router.packet_pool.copy_packet(&reply),
+                },
+            )?;
             assert_eq!(receive_backend_packet(&other_client).await?, reply);
             assert_eq!(router.cid_routes.get(b"original"), Some(&0));
             assert!(!router.connections[&1].cids.contains(b"original".as_slice()));
@@ -2899,9 +2918,9 @@ mod tests {
             let (tx, _rx) = tokio::sync::mpsc::channel(1);
             let conn = router.connections.get_mut(&0).unwrap();
             if lifetime_expired {
-                conn.deadline = Some(Instant::now() - Duration::from_secs(1));
+                conn.deadline = Some(Instant::now().checked_sub(Duration::from_secs(1)).unwrap());
             } else {
-                conn.last_seen = Instant::now() - Duration::from_secs(61);
+                conn.last_seen = Instant::now().checked_sub(Duration::from_secs(61)).unwrap();
             }
             let last_seen = conn.last_seen;
             let initial_key_dcid = conn.initial_key_dcid.clone();
@@ -2920,15 +2939,13 @@ mod tests {
             let mut sockets = ProxySockets::new("127.0.0.1:0".parse()?)?;
             let mut retry = long_packet_with_cids(b"", b"retrycid");
             retry[0] = 0xf0;
-            router
-                .handle_backend_datagram(
-                    &mut sockets,
-                    BackendDatagram {
-                        conn_id: 0,
-                        packet: router.packet_pool.copy_packet(&retry),
-                    },
-                )
-                .await?;
+            router.handle_backend_datagram(
+                &mut sockets,
+                BackendDatagram {
+                    conn_id: 0,
+                    packet: router.packet_pool.copy_packet(&retry),
+                },
+            )?;
             assert_backend_empty(&client);
             assert!(sockets.writer.is_none());
             let conn = &router.connections[&0];
@@ -2961,15 +2978,13 @@ mod tests {
         let mut retry = long_packet_with_cids(b"", b"retrycid");
         retry[0] = 0xf0;
         retry.extend_from_slice(b"token-and-tag-placeholder");
-        router
-            .handle_backend_datagram(
-                &mut sockets,
-                BackendDatagram {
-                    conn_id: 0,
-                    packet: router.packet_pool.copy_packet(&retry),
-                },
-            )
-            .await?;
+        router.handle_backend_datagram(
+            &mut sockets,
+            BackendDatagram {
+                conn_id: 0,
+                packet: router.packet_pool.copy_packet(&retry),
+            },
+        )?;
         assert_eq!(receive_backend_packet(&client).await?, retry);
         assert_eq!(router.connections[&0].initial_key_dcid, b"retrycid");
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
@@ -3006,7 +3021,7 @@ default: <
         .await?;
         match &config.rules[0].backend {
             Backend::Udp { addr } => assert_eq!(addr.to_string(), "[::1]:8443"),
-            other => panic!("unexpected backend {other:?}"),
+            Backend::Null => panic!("unexpected null backend"),
         }
         Ok(())
     }
@@ -3211,13 +3226,13 @@ default: <
 
         let config = Arc::new(
             make_config(
-                r#"
+                r"
 default: <
     backend: <
         null: <>
     >
 >
-"#,
+",
             )
             .await?,
         );
@@ -3242,15 +3257,13 @@ default: <
         );
 
         let packet = long_packet_with_cids(&client_cid, b"server01");
-        router
-            .handle_backend_datagram(
-                &mut sockets,
-                BackendDatagram {
-                    conn_id,
-                    packet: router.packet_pool.copy_packet(&packet),
-                },
-            )
-            .await?;
+        router.handle_backend_datagram(
+            &mut sockets,
+            BackendDatagram {
+                conn_id,
+                packet: router.packet_pool.copy_packet(&packet),
+            },
+        )?;
 
         let mut buf = [0u8; 2048];
         let (n, _) =
@@ -3270,13 +3283,13 @@ default: <
 
         let config = Arc::new(
             make_config(
-                r#"
+                r"
 default: <
     backend: <
         null: <>
     >
 >
-"#,
+",
             )
             .await?,
         );
@@ -3300,15 +3313,13 @@ default: <
 
         let server_cid = b"server01".to_vec();
         let packet = long_packet_with_cids(&[], &server_cid);
-        router
-            .handle_backend_datagram(
-                &mut sockets,
-                BackendDatagram {
-                    conn_id,
-                    packet: router.packet_pool.copy_packet(&packet),
-                },
-            )
-            .await?;
+        router.handle_backend_datagram(
+            &mut sockets,
+            BackendDatagram {
+                conn_id,
+                packet: router.packet_pool.copy_packet(&packet),
+            },
+        )?;
 
         let mut buf = [0u8; 2048];
         let (n, _) =
@@ -3328,13 +3339,13 @@ default: <
 
         let config = Arc::new(
             make_config(
-                r#"
+                r"
 default: <
     backend: <
         null: <>
     >
 >
-"#,
+",
             )
             .await?,
         );
@@ -3400,7 +3411,7 @@ default: <
             .find(|id| **id != current_id)
             .unwrap();
         router.connections.get_mut(&old_id).unwrap().last_seen =
-            Instant::now() - Duration::from_secs(61);
+            Instant::now().checked_sub(Duration::from_secs(61)).unwrap();
         router.cleanup();
         assert!(router.connections.contains_key(&current_id));
         assert_eq!(
@@ -3436,7 +3447,9 @@ default: <
             let rule = protos::Rule {
                 regex: Some(pattern.into()),
                 backend: Some(protos::Backend {
-                    backend_type: Some(protos::backend::BackendType::Null(Default::default())),
+                    backend_type: Some(protos::backend::BackendType::Null(
+                        protos::backend::Null::default(),
+                    )),
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -3516,9 +3529,7 @@ default: <
             let datagram = tokio::time::timeout(Duration::from_secs(2), rx.recv())
                 .await?
                 .unwrap();
-            router
-                .handle_backend_datagram(&mut sockets, datagram)
-                .await?;
+            router.handle_backend_datagram(&mut sockets, datagram)?;
             let len = tokio::time::timeout(Duration::from_secs(2), client.recv(&mut buf)).await??;
             assert_eq!(&buf[..len], response);
         }
@@ -3536,7 +3547,7 @@ default: <
         assert_eq!(router.lb_paths.len(), 2);
         assert!(backend.try_recv_from(&mut buf).is_err());
         router.connections.get_mut(&0).unwrap().last_seen =
-            Instant::now() - Duration::from_secs(61);
+            Instant::now().checked_sub(Duration::from_secs(61)).unwrap();
         router.cleanup();
         assert_eq!(router.lb_paths.len(), 1);
         assert_eq!(router.lb_paths.get(&(peer_b, addr)), Some(&1));
@@ -3640,7 +3651,7 @@ default: <
                 SocketAddr::V4(v4) => {
                     SocketAddr::new(IpAddr::V6(v4.ip().to_ipv6_mapped()), v4.port())
                 }
-                v6 => v6,
+                v6 @ SocketAddr::V6(_) => v6,
             };
             for codec in [&old_codec, &new_codec] {
                 let short = routable_packet(codec, 123, 9);
