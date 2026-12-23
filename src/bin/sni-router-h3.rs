@@ -23,10 +23,13 @@ mod quic_lb;
 mod resolver;
 #[path = "../sni_labels.rs"]
 mod sni_labels;
+#[path = "../sni_match.rs"]
+mod sni_match;
 #[path = "../version.rs"]
 mod version;
 
 use cid_routes::CidRoutes;
+use sni_match::compile_full_match;
 #[path = "../h3_udp.rs"]
 mod udp;
 use udp::{MAX_DATAGRAM_SIZE, Packet, PacketPool, SendQueue, send_or_queue};
@@ -375,18 +378,6 @@ async fn load_config(filename: &str) -> Result<Config> {
     Ok(config)
 }
 
-/// Compile a routing regex that must match the entire hostname.
-fn compile_full_match(pattern: &str) -> Result<regex::Regex> {
-    // Validate before wrapping so the pattern cannot close the added group.
-    regex::Regex::new(pattern)?;
-    Ok(
-        regex::Regex::new(&format!(r"\A(?:{pattern})\z")).or_else(|_| {
-            // A trailing free-spacing comment can swallow the closing group.
-            regex::Regex::new(&format!("\\A(?:{pattern}\n)\\z"))
-        })?,
-    )
-}
-
 fn peer_ip_v6(peer: SocketAddr) -> Ipv6Addr {
     match peer.ip() {
         IpAddr::V4(v4) => v4.to_ipv6_mapped(),
@@ -517,7 +508,7 @@ fn min_timeout(a: Option<Duration>, b: Option<Duration>) -> Option<Duration> {
     }
 }
 
-/// Extract SNI `host_name` from a TLS `ClientHello` handshake message.
+/// Extract normalized SNI `host_name` from a TLS `ClientHello` handshake message.
 fn extract_tls_sni(clienthello: &[u8]) -> Result<Option<String>> {
     if clienthello.len() < 4 {
         bail!("ClientHello too short for handshake header");
@@ -603,9 +594,9 @@ fn extract_tls_sni(clienthello: &[u8]) -> Result<Option<String>> {
                     bail!("server_name: truncated host entry");
                 }
                 if name_type == 0 {
-                    return Ok(Some(
-                        String::from_utf8_lossy(&ext[k..k + host_len]).to_string(),
-                    ));
+                    return Ok(Some(sni_match::normalize(&String::from_utf8_lossy(
+                        &ext[k..k + host_len],
+                    ))));
                 }
                 k += host_len;
             }
@@ -2984,6 +2975,34 @@ mod tests {
         assert_eq!(router.connections[&1].last_seen, last_seen);
         router.cleanup();
         assert!(!router.client_routes.contains_key(&peer));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn equivalent_sni_spellings_cannot_dodge_acl() -> Result<()> {
+        let backend = UdpSocket::bind("127.0.0.1:0").await?;
+        let addr = backend.local_addr()?;
+        let config = make_config(&format!(
+            r#"
+            rules: < regex: "admin[.]example" acl: < default_action: DROP >
+                     backend: < proxy: < addr: "{addr}" > > >
+            default: < backend: < proxy: < addr: "{addr}" > > >
+        "#
+        ))
+        .await?;
+        let mut router = Router::new(Arc::new(config), Duration::from_secs(60));
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let peer = "127.0.0.1:40001".parse()?;
+        for (n, sni) in ["admin.example", "ADMIN.example", "admin.example."]
+            .into_iter()
+            .enumerate()
+        {
+            let hello = crypto_frame(0, &minimal_clienthello_sni(sni));
+            let initial = protected_initial_packet(&n.to_be_bytes(), b"", &hello);
+            router.handle_datagram(peer, &initial, &tx).await?;
+            assert!(router.connections.is_empty(), "{sni} accepted");
+        }
+        assert_backend_empty(&backend);
         Ok(())
     }
 

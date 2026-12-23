@@ -39,6 +39,9 @@ message Rule {
         // matches any character. E.g.:
         //    (www[.]|)example[.]com
         //
+        // The regex must match the whole name. Case is ignored, and a single
+        // trailing dot in the SNI is removed before matching.
+        //
         // The `default` rule must not have a regex specified, since it matches
         // everything not previously matched.
         optional string regex = 1;

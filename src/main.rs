@@ -47,11 +47,13 @@ mod metrics_push;
 mod privs;
 mod resolver;
 mod sni_labels;
+mod sni_match;
 mod version;
 
 use anyhow::anyhow;
 use anyhow::{Context, Result, bail};
 use clap::Parser;
+use sni_match::compile_full_match;
 use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
 use tokio::net::UnixDatagram;
@@ -780,7 +782,7 @@ async fn recv_fd_over_uds(sock: &UnixDatagram) -> Result<(tokio::net::TcpStream,
 }
 
 /// Extract SNI `host_name` from a TLS `ClientHello` (handshake header + body).
-/// Returns Ok(Some(host)) if found, Ok(None) if no SNI extension exists.
+/// Returns the normalized Ok(Some(host)) if found, Ok(None) if no SNI extension exists.
 ///
 /// This function is mostly jippitycoded. Seems to work, and reviewing it it seems
 /// safe.
@@ -877,8 +879,8 @@ fn extract_sni(clienthello: &[u8]) -> Result<Option<String>> {
                 if name_type == 0 {
                     let host_bytes = &ext[k..k + host_len];
                     // RFC 6066: ASCII, no trailing dot, no NULs. We’ll do a lossy UTF-8 just in case.
-                    let host = String::from_utf8_lossy(host_bytes).to_string();
-                    return Ok(Some(host));
+                    let host = String::from_utf8_lossy(host_bytes);
+                    return Ok(Some(sni_match::normalize(&host)));
                 }
                 k += host_len;
             }
@@ -1466,18 +1468,6 @@ async fn connect_or_handoff_backend_with_timeout(
     } else {
         fut.await
     }
-}
-
-/// Compile a routing regex that must match the entire hostname.
-fn compile_full_match(pattern: &str) -> Result<regex::Regex> {
-    // Validate before wrapping so the pattern cannot close the added group.
-    regex::Regex::new(pattern)?;
-    Ok(
-        regex::Regex::new(&format!(r"\A(?:{pattern})\z")).or_else(|_| {
-            // A trailing free-spacing comment can swallow the closing group.
-            regex::Regex::new(&format!("\\A(?:{pattern}\n)\\z"))
-        })?,
-    )
 }
 
 fn acl_action(acl: &Acl, peer: &std::net::Ipv6Addr) -> protos::AclAction {
@@ -2439,6 +2429,21 @@ default: < backend: < null: <> > >
         let error = format!("{error:#}");
         assert!(error.contains(r"x\r\nforged"), "{error}");
         assert!(!error.contains(['\r', '\n']), "{error}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn equivalent_sni_spellings_cannot_dodge_acl() -> Result<()> {
+        let config = make_config(
+            r#"
+rules: < regex: "admin[.]example" acl: < default_action: DROP > backend: < null: <> > >
+default: < backend: < null: <> > >
+"#,
+        )?;
+        for sni in ["admin.example", "ADMIN.example", "admin.example."] {
+            assert!(route_sni(&config, sni).await.is_err(), "{sni} accepted");
+        }
+        assert!(route_sni(&config, "www.example").await.is_ok());
         Ok(())
     }
 

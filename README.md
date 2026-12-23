@@ -94,6 +94,9 @@ default: <
 
 ## ACLs and backends shared between names
 
+SNI matching ignores case and one trailing dot, so `ADMIN.example.com.` matches
+the rule for `admin[.]example[.]com`.
+
 An ACL matches client addresses, but which rule's ACL applies is chosen by the
 SNI, and the SNI is whatever the client claims. The router does not check it
 against the HTTP `Host` header or `:authority`.
