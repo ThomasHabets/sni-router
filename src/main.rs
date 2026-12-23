@@ -42,6 +42,7 @@ use prometheus::Histogram;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
+mod config_loader;
 mod metrics_push;
 mod privs;
 mod resolver;
@@ -1701,9 +1702,8 @@ impl AcceptBackoff {
 
 async fn mainloop(
     mut config: Arc<Config>,
-    config_filename: &str,
+    mut loader: config_loader::Loader<Config>,
     listener: IngressListener,
-    allow_keylogging: bool,
 ) -> Result<()> {
     let mut id = 0;
     let mut accept_backoff = AcceptBackoff::default();
@@ -1713,14 +1713,11 @@ async fn mainloop(
         let conn = tokio::select! {
             r = accept_backoff.accept(|| listener.accept()) => r,
             _ = hups.recv() => {
-                let cwd = std::env::current_dir().map(|c|c.display().to_string()).unwrap_or("<unknown>".to_string());
-                info!("Got SIGHUP. Loading new config {config_filename:?} in cwd {cwd:?}");
-                match load_config(config_filename, allow_keylogging) {
-                    Ok(c) => config = Arc::new(c),
-                    Err(e) => error!(
-                        "Failed to load config {config_filename:?}, staying with old config: {e}"
-                    ),
-                }
+                loader.request()?;
+                continue;
+            }
+            loaded = loader.next() => {
+                config = Arc::new(loaded?);
                 continue;
             }
         };
@@ -1844,20 +1841,15 @@ async fn main() -> Result<()> {
         opt.allow_keylogging,
     )?;
     resolver::start_hosts_reload()?;
-    // Config.
-    let config = load_config(&opt.config, opt.allow_keylogging)
-        .context(format!("Loading config {:?}", opt.config))?;
+    let (config, loader) = config_loader::Loader::start(opt.config, move |path| {
+        load_config(path, opt.allow_keylogging)
+    })
+    .await?;
 
     if let Some(url) = opt.prometheus {
         metrics_push::start(REGISTRY.clone(), opt.prometheus_job, url)?;
     }
-    mainloop(
-        Arc::new(config),
-        &opt.config,
-        listener,
-        opt.allow_keylogging,
-    )
-    .await
+    mainloop(Arc::new(config), loader, listener).await
 }
 
 #[cfg(test)]
@@ -1868,6 +1860,15 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     const MAX_TEST_CONNECTION_TIME: tokio::time::Duration = tokio::time::Duration::from_secs(5);
+
+    async fn serve(config: Config, listener: IngressListener) -> Result<()> {
+        let mut initial = Some(config);
+        let (config, loader) = config_loader::Loader::start(String::new(), move |_| {
+            initial.take().context("no test config to reload")
+        })
+        .await?;
+        mainloop(Arc::new(config), loader, listener).await
+    }
 
     fn make_config(s: &str) -> Result<Config> {
         let tmp_dir = tempfile::TempDir::new()?;
@@ -2484,7 +2485,7 @@ handshake_timeout_ms: 1234
                     sockfile.display()
                 ))?;
                 let _main = tokio::task::spawn(async move {
-                    mainloop(Arc::new(config), "", IngressListener::Tcp(listener), false).await
+                    serve(config, IngressListener::Tcp(listener)).await
                 });
 
                 let (done_tx1, mut done_rx_bar) = tokio::sync::mpsc::channel::<()>(1);
@@ -2615,20 +2616,12 @@ handshake_timeout_ms: 1234
         ))?;
 
         let _frontend = tokio::task::spawn(async move {
-            mainloop(
-                Arc::new(frontend_config),
-                "",
-                IngressListener::Tcp(frontend_listener),
-                false,
-            )
-            .await
+            serve(frontend_config, IngressListener::Tcp(frontend_listener)).await
         });
         let _backend = tokio::task::spawn(async move {
-            mainloop(
-                Arc::new(backend_config),
-                "",
+            serve(
+                backend_config,
                 IngressListener::UnixDatagram(handoff_listener),
-                false,
             )
             .await
         });
@@ -2728,9 +2721,8 @@ handshake_timeout_ms: 1234
                 }
                 _ => unreachable!(),
             }
-            let router = tokio::spawn(async move {
-                mainloop(Arc::new(config), "", IngressListener::Tcp(listener), false).await
-            });
+            let router =
+                tokio::spawn(async move { serve(config, IngressListener::Tcp(listener)).await });
             let result = tokio::time::timeout(MAX_TEST_CONNECTION_TIME, async {
                 let stream = tokio::net::TcpStream::connect(addr).await?;
                 let connector = tokio_rustls::TlsConnector::from(client_config);
@@ -2988,9 +2980,8 @@ handshake_timeout_ms: 1234
         "#,
             MAX_TEST_CONNECTION_TIME.as_millis()
         ))?;
-        let _main = tokio::task::spawn(async move {
-            mainloop(Arc::new(config), "", IngressListener::Tcp(listener), false).await
-        });
+        let _main =
+            tokio::task::spawn(async move { serve(config, IngressListener::Tcp(listener)).await });
 
         let mut stream = tokio::net::TcpStream::connect(format!("[::1]:{listener_port}")).await?;
         let mut buf = [0u8; 1];
@@ -3055,9 +3046,8 @@ default: <
         "#,
             MAX_TEST_CONNECTION_TIME.as_millis()
         ))?;
-        let _main = tokio::task::spawn(async move {
-            mainloop(Arc::new(config), "", IngressListener::Tcp(listener), false).await
-        });
+        let _main =
+            tokio::task::spawn(async move { serve(config, IngressListener::Tcp(listener)).await });
 
         let backend = tokio::spawn(async move {
             let (mut stream, _) = backend.accept().await?;

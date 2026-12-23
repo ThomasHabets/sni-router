@@ -108,6 +108,18 @@ connections close.
 handshakes, including default frontend-TLS routes. Disabling metric export does
 not stop collection or retention.
 
+## Configuration reloads
+
+Both routers wait for a valid initial configuration before serving traffic.
+Send SIGHUP to reload in the background. The current configuration stays
+active while the router reads files, validates rules and resolves HTTP/3
+backends. A failed reload leaves it active. Existing TCP connections and
+HTTP/3 paths keep their original routing.
+
+Reloads run one at a time. Additional signals during a load queue at most
+one more reload. Each startup load and reload logs the filename and
+`elapsed_ms` at INFO on success or ERROR on failure.
+
 ## DNS resolution
 
 The default `hickory-resolver` Cargo feature uses a shared asynchronous DNS

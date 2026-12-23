@@ -9,6 +9,8 @@
 
 #[path = "../h3_cid_routes.rs"]
 mod cid_routes;
+#[path = "../config_loader.rs"]
+mod config_loader;
 #[path = "../h3_metrics.rs"]
 mod metrics;
 #[path = "../metrics_push.rs"]
@@ -1754,7 +1756,7 @@ fn spawn_backend_reader(
 async fn mainloop(
     mut sockets: ProxySockets,
     mut router: Router,
-    config_filename: &str,
+    mut loader: config_loader::Loader<Config>,
 ) -> Result<()> {
     let mut client_buf = vec![0u8; MAX_DATAGRAM_SIZE];
     let (backend_tx, mut backend_rx) = tokio::sync::mpsc::channel::<BackendDatagram>(1024);
@@ -1789,18 +1791,8 @@ async fn mainloop(
                     warn!("handling backend UDP datagram: {e:#}");
                 }
             }
-            _ = hups.recv() => {
-                let cwd = std::env::current_dir()
-                    .map(|c| c.display().to_string())
-                    .unwrap_or_else(|_| "<unknown>".to_string());
-                info!("Got SIGHUP. Loading new config {config_filename:?} in cwd {cwd:?}");
-                match load_config(config_filename).await {
-                    Ok(config) => router.set_config(Arc::new(config)),
-                    Err(e) => error!(
-                        "Failed to load config {config_filename:?}, staying with old config: {e}"
-                    ),
-                }
-            }
+            _ = hups.recv() => loader.request()?,
+            loaded = loader.next() => router.set_config(Arc::new(loaded?)),
             _ = cleanup.tick() => {
                 router.cleanup();
             }
@@ -1852,15 +1844,16 @@ async fn main() -> Result<()> {
     )?;
 
     resolver::start_hosts_reload()?;
-    let config = load_config(&opt.config)
-        .await
-        .with_context(|| format!("Loading config {:?}", opt.config))?;
+    let runtime = tokio::runtime::Handle::current();
+    let (config, loader) =
+        config_loader::Loader::start(opt.config, move |path| runtime.block_on(load_config(path)))
+            .await?;
     let mut router = Router::new(Arc::new(config), Duration::from_millis(opt.idle_timeout_ms));
     router.limits = opt.limits;
     if let Some(url) = opt.prometheus {
         metrics_push::start(router.metrics.registry.clone(), opt.prometheus_job, url)?;
     }
-    mainloop(sockets, router, &opt.config).await
+    mainloop(sockets, router, loader).await
 }
 
 #[cfg(test)]
