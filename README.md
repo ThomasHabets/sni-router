@@ -287,6 +287,14 @@ socket that received them.
 
 Fresh Initial packets still undergo ClientHello reassembly, SNI routing, and
 ACL evaluation, even when the client address and port already have a route.
+
+The same checks apply to an Initial that could start a new connection using a
+CID that's already routed. The router remembers each accepted ClientHello for the
+lifetime of the path, up to 256 KiB per path. Datagrams are dropped if they
+contradict it, so a client can't have one ClientHello approved and then show the
+backend another. They are also dropped if they contain long header packets of
+other QUIC versions, which can't be inspected.
+
 Multiple connections may share a client address and port, but ambiguous
 unknown-CID packets are dropped until only one live connection remains.
 
@@ -364,7 +372,7 @@ budget measures datagram buffering; CRYPTO reassembly and metadata consume
 additional memory bounded by the per-handshake limits.
 
 Resource drops are counted by `quic_routing_dropped_datagrams_total` with reasons
-`path_limit`, `client_path_limit`, `pending_handshake_limit`,
+`path_limit`, `client_path_limit`, `clienthello_limit`, `pending_handshake_limit`,
 `client_pending_handshake_limit`, `pending_bytes_limit`,
 `crypto_fragment_limit`, and `cid_limit`. `quic_cid_limit_total` also counts
 attempts to add CID aliases beyond the budget, even when the packet itself is
@@ -453,8 +461,9 @@ Configurations 0 through 6 may coexist. Decoding a mapped backend ID takes
 precedence over learned CID and client-address routing. CIDs without a configured
 mapping continue through the existing routing fallbacks.
 
-Initial packets with unroutable CIDs still undergo SNI routing and ACL checks.
-**A routable backend ID is sufficient authorization for forwarding**, including
+Initial packets that could start a new connection undergo SNI routing and ACL
+checks, even with a routable CID. For all other packets,
+**a routable backend ID is sufficient authorization for forwarding**, including
 from a new client address; SNI ACLs are not checked again. QUIC-LB encryption is
 not client authentication: the backend authenticates packets and validates new
 paths using QUIC.

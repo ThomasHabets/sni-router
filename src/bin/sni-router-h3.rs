@@ -72,6 +72,9 @@ const QUIC_V1_INITIAL_SALT: &[u8] = &[
 const MAX_PENDING_DATAGRAMS: usize = 32;
 const MAX_PENDING_BYTES: usize = 128 * 1024;
 
+/// Accepted `ClientHello` bytes remembered per path.
+const MAX_HELLO_BYTES_PER_PATH: usize = 256 * 1024;
+
 const MAX_CRYPTO_FRAGMENTS: usize = 128;
 
 fn positive_usize(value: &str) -> std::result::Result<usize, String> {
@@ -887,6 +890,78 @@ fn read_crypto_frames(payload: &[u8]) -> Result<Vec<(u64, &[u8])>> {
     Ok(frames)
 }
 
+/// Accepted `ClientHello` messages by the Initial DCID they arrived with.
+type AcceptedHellos = HashMap<Vec<u8>, Vec<u8>>;
+
+/// Length of the first packet in a datagram, given its parsed long header.
+fn long_packet_len(packet: &[u8], cids: &LongPacketCids) -> Result<usize> {
+    match cids.packet_type {
+        QUIC_PACKET_TYPE_INITIAL => Ok(parse_initial_header(packet)?.packet_end),
+        QUIC_PACKET_TYPE_ZERO_RTT | QUIC_PACKET_TYPE_HANDSHAKE => {
+            let mut i = 5 + 1 + cids.dcid.len() + 1 + cids.scid.len();
+            let len = usize::try_from(read_varint(packet, &mut i)?)?;
+            i.checked_add(len)
+                .filter(|end| *end <= packet.len())
+                .context("truncated QUIC packet payload")
+        }
+        other => bail!("QUIC packet type {other} has no length"),
+    }
+}
+
+/// Whether CRYPTO data agrees with the accepted `ClientHello`. Data after its
+/// end is allowed, since it can't change the message.
+fn crypto_matches_hello(payload: &[u8], hello: &[u8]) -> bool {
+    read_crypto_frames(payload).is_ok_and(|frames| {
+        frames.iter().all(|(offset, data)| {
+            let accepted = usize::try_from(*offset)
+                .ok()
+                .and_then(|offset| hello.get(offset..))
+                .unwrap_or_default();
+            accepted.iter().zip(*data).all(|(a, b)| a == b)
+        })
+    })
+}
+
+/// Check that a client datagram can't show the backend a `ClientHello` other
+/// than those that passed SNI routing and ACLs. Returns the drop reason if not.
+///
+/// An Initial can open a new backend connection only if it's protected by keys
+/// derived from its own DCID, so others are left for the backend to judge.
+fn verify_client_datagram(
+    datagram: &[u8],
+    accepted: &AcceptedHellos,
+) -> std::result::Result<(), &'static str> {
+    let mut rest = datagram;
+    let mut first_dcid = None;
+    while let Ok(Some(cids)) = parse_long_packet_cids(rest) {
+        if cids.version != QUIC_VERSION_1 {
+            // Could be an Initial that we don't know how to inspect.
+            return Err("unsupported_packet");
+        }
+        // Coalesced packets must share a DCID (RFC 9000 section 12.2).
+        if first_dcid.get_or_insert_with(|| cids.dcid.clone()) != &cids.dcid {
+            return Err("coalesced_cid_mismatch");
+        }
+        if cids.packet_type == QUIC_PACKET_TYPE_INITIAL {
+            let ok = match (accepted.get(&cids.dcid), decrypt_initial_packet(rest)) {
+                (Some(hello), Ok(initial)) => crypto_matches_hello(&initial.payload, hello),
+                (None, Err(_)) => true,
+                // Either a new unchecked handshake, or a packet for a checked
+                // one that we fail to read but the backend may not.
+                (None, Ok(_)) | (Some(_), Err(_)) => false,
+            };
+            if !ok {
+                return Err("clienthello_mismatch");
+            }
+        }
+        let Ok(len) = long_packet_len(rest, &cids) else {
+            break;
+        };
+        rest = &rest[len..];
+    }
+    Ok(())
+}
+
 fn skip_ack_frame(payload: &[u8], i: &mut usize, has_ecn: bool) -> Result<()> {
     let _largest_acknowledged = read_varint(payload, i)?;
     let _ack_delay = read_varint(payload, i)?;
@@ -992,6 +1067,11 @@ impl CryptoReassembly {
     }
 }
 
+struct CompleteHello {
+    sni: Option<String>,
+    bytes: Vec<u8>,
+}
+
 #[derive(Debug)]
 struct PendingConnection {
     client_addr: SocketAddr,
@@ -1000,6 +1080,8 @@ struct PendingConnection {
     datagrams: Vec<Vec<u8>>,
     buffered_bytes: usize,
     crypto: CryptoReassembly,
+    /// The complete `ClientHello`, once accepted. Empty for migrated paths.
+    hello: Vec<u8>,
     created: Instant,
     last_seen: Instant,
 }
@@ -1013,6 +1095,7 @@ impl PendingConnection {
             datagrams: Vec::new(),
             buffered_bytes: 0,
             crypto: CryptoReassembly::default(),
+            hello: Vec::new(),
             created: now,
             last_seen: now,
         }
@@ -1036,6 +1119,8 @@ impl PendingConnection {
 }
 
 struct Connection {
+    backend_addr: SocketAddr,
+    hellos: AcceptedHellos,
     backend_socket: Arc<UdpSocket>,
     backend_writer: Option<SendQueue>,
     backend_task: tokio::task::JoinHandle<()>,
@@ -1192,7 +1277,31 @@ impl Router {
             Some(long) => Some(long.dcid.as_slice()),
             None => packet.get(1..1 + quic_lb::CID_LEN),
         };
-        if let Some(addr) = cid.and_then(|cid| self.lb_backend(cid)) {
+        let lb_addr = cid.and_then(|cid| self.lb_backend(cid));
+        let is_initial = long.as_ref().is_some_and(|long| {
+            long.version == QUIC_VERSION_1 && long.packet_type == QUIC_PACKET_TYPE_INITIAL
+        });
+        if is_initial && let Ok(initial) = decrypt_initial_packet(packet) {
+            // This may open a new backend connection, so knowing the CID is not
+            // enough. Require SNI routing unless this handshake already had it.
+            let id = match lb_addr {
+                Some(addr) => self
+                    .lb_paths
+                    .get(&(normalize_socket_addr(peer), addr))
+                    .copied(),
+                None => conn_id,
+            };
+            let conn = id.and_then(|id| self.connections.get(&id));
+            if conn.is_none_or(|conn| {
+                socket_addrs_equal(peer, conn.client_addr)
+                    && !conn.hellos.contains_key(&initial.dcid)
+            }) {
+                return self
+                    .handle_initial(peer, packet, initial, backend_events)
+                    .await;
+            }
+        }
+        if let Some(addr) = lb_addr {
             let path_key = (normalize_socket_addr(peer), addr);
             if let Some(id) = self.lb_paths.get(&path_key).copied() {
                 let conn = &self.connections[&id];
@@ -1201,6 +1310,15 @@ impl Router {
                     return Ok(());
                 }
                 return self.forward_established_client_datagram(id, peer, packet, None);
+            }
+            // Clients can't migrate before the handshake completes.
+            if is_initial {
+                self.metrics.dropped("invalid_initial", 1);
+                return Ok(());
+            }
+            if let Err(reason) = verify_client_datagram(packet, &AcceptedHellos::new()) {
+                self.metrics.dropped(reason, 1);
+                return Ok(());
             }
             let mut pending = PendingConnection::new(peer, Vec::new(), Instant::now());
             pending.push_datagram(packet.to_vec())?;
@@ -1218,9 +1336,7 @@ impl Router {
         }
 
         let Some(conn_id) = conn_id else {
-            return self
-                .handle_unrouted_client_datagram(peer, packet, long, backend_events)
-                .await;
+            return self.handle_unrouted_client_datagram(peer, packet, long);
         };
 
         let Some(conn) = self.connections.get(&conn_id) else {
@@ -1353,12 +1469,12 @@ impl Router {
         Ok(())
     }
 
-    async fn handle_unrouted_client_datagram(
+    /// Handle a datagram with an unknown CID that doesn't start a handshake.
+    fn handle_unrouted_client_datagram(
         &mut self,
         peer: SocketAddr,
         packet: &[u8],
         long: Option<LongPacketCids>,
-        backend_events: &tokio::sync::mpsc::Sender<BackendDatagram>,
     ) -> Result<()> {
         let Some(long) = long else {
             return self.forward_by_peer_affinity(peer, packet, None, false);
@@ -1380,15 +1496,59 @@ impl Router {
             return Ok(());
         }
 
-        let decrypted = match decrypt_initial_packet(packet) {
-            Ok(decrypted) => decrypted,
-            Err(e) => {
-                debug!("Initial from {peer} did not decrypt as a new connection: {e}");
-                return self.forward_by_peer_affinity(peer, packet, Some(long), true);
-            }
+        debug!("Initial from {peer} did not decrypt as a new connection");
+        self.forward_by_peer_affinity(peer, packet, Some(long), true)
+    }
+
+    /// Add an Initial to its pending handshake. Returns the `ClientHello` if
+    /// that completed it, or the reason to drop the handshake.
+    fn buffer_initial(
+        &mut self,
+        peer: SocketAddr,
+        packet: &[u8],
+        pending_key: &(SocketAddr, Vec<u8>),
+        scid: Vec<u8>,
+        crypto_frames: Vec<(u64, &[u8])>,
+    ) -> std::result::Result<Option<CompleteHello>, &'static str> {
+        let now = Instant::now();
+        let pending = self.pending.entry(pending_key.clone()).or_insert_with(|| {
+            self.metrics.pending.inc();
+            self.client_pending.add(peer);
+            PendingConnection::new(peer, pending_key.1.clone(), now)
+        });
+        // Buffer first: a rejected datagram must not grow CID/CRYPTO state.
+        pending
+            .push_datagram(packet.to_vec())
+            .map_err(|_| "pending_handshake_limit")?;
+        self.pending_bytes += packet.len();
+        self.metrics
+            .pending_bytes
+            .set(i64::try_from(self.pending_bytes).unwrap_or(i64::MAX));
+        pending.last_seen = now;
+        if !scid.is_empty() {
+            pending.client_cids.insert(scid);
+        }
+        for (offset, data) in crypto_frames {
+            pending
+                .crypto
+                .insert(offset, data)
+                .map_err(|_| "crypto_fragment_limit")?;
+        }
+        let Some(hello) = pending
+            .crypto
+            .clienthello()
+            .map_err(|_| "invalid_initial")?
+        else {
+            return Ok(None);
         };
-        self.handle_initial(peer, packet, decrypted, backend_events)
-            .await
+        let sni = extract_tls_sni(hello).unwrap_or_else(|e| {
+            warn!("using default backend for {peer} because ClientHello SNI parse failed: {e}");
+            None
+        });
+        Ok(Some(CompleteHello {
+            sni,
+            bytes: hello.to_vec(),
+        }))
     }
 
     async fn handle_initial(
@@ -1430,46 +1590,10 @@ impl Router {
             self.metrics.dropped("pending_bytes_limit", 1);
             return Ok(());
         }
-        let now = Instant::now();
-        let progress: std::result::Result<Option<Option<String>>, &'static str> = (|| {
-            let pending = self.pending.entry(pending_key.clone()).or_insert_with(|| {
-                self.metrics.pending.inc();
-                self.client_pending.add(peer);
-                PendingConnection::new(peer, decrypted.dcid.clone(), now)
-            });
-            // Buffer first: a rejected datagram must not grow CID/CRYPTO state.
-            pending
-                .push_datagram(packet.to_vec())
-                .map_err(|_| "pending_handshake_limit")?;
-            self.pending_bytes += packet.len();
-            self.metrics
-                .pending_bytes
-                .set(i64::try_from(self.pending_bytes).unwrap_or(i64::MAX));
-            pending.last_seen = now;
-            if !decrypted.scid.is_empty() {
-                pending.client_cids.insert(decrypted.scid);
-            }
-            for (offset, data) in crypto_frames {
-                pending
-                    .crypto
-                    .insert(offset, data)
-                    .map_err(|_| "crypto_fragment_limit")?;
-            }
-            let Some(hello) = pending
-                .crypto
-                .clienthello()
-                .map_err(|_| "invalid_initial")?
-            else {
-                return Ok(None);
-            };
-            let sni = extract_tls_sni(hello).unwrap_or_else(|e| {
-                warn!("using default backend for {peer} because ClientHello SNI parse failed: {e}");
-                None
-            });
-            Ok(Some(sni))
-        })();
-        let sni = match progress {
-            Ok(Some(sni)) => sni,
+        let progress =
+            self.buffer_initial(peer, packet, &pending_key, decrypted.scid, crypto_frames);
+        let CompleteHello { sni, bytes: hello } = match progress {
+            Ok(Some(progress)) => progress,
             Ok(None) => {
                 trace!("waiting for more QUIC Initial CRYPTO data from {peer}");
                 return Ok(());
@@ -1481,9 +1605,20 @@ impl Router {
             }
         };
         self.record_sni(sni.as_deref());
-        let Some(pending) = self.remove_pending(&pending_key) else {
+        let Some(mut pending) = self.remove_pending(&pending_key) else {
             return Ok(());
         };
+        // The backend may resolve conflicting fragments differently than we do.
+        let accepted = AcceptedHellos::from([(pending.initial_dcid.clone(), hello.clone())]);
+        if let Some(reason) = pending
+            .datagrams
+            .iter()
+            .find_map(|datagram| verify_client_datagram(datagram, &accepted).err())
+        {
+            self.metrics.dropped(reason, pending.datagrams.len());
+            return Ok(());
+        }
+        pending.hello = hello;
         let route = self.route_for_sni(peer, sni)?;
         self.metrics
             .routing_latency
@@ -1507,6 +1642,11 @@ impl Router {
             let now = Instant::now();
             if conn.expired(now, self.idle_timeout) {
                 self.metrics.dropped("expired", 1);
+                return Ok(());
+            }
+            if let Err(reason) = verify_client_datagram(packet, &conn.hellos) {
+                self.metrics.dropped(reason, 1);
+                debug!("dropping datagram from {peer} for connection id={conn_id}: {reason}");
                 return Ok(());
             }
             conn.client_addr = peer;
@@ -1541,7 +1681,7 @@ impl Router {
         }
         let requested_cids: HashSet<_> = std::iter::once(&pending.initial_dcid)
             .chain(pending.client_cids.iter())
-            .filter(|cid| !cid.is_empty())
+            .filter(|cid| !cid.is_empty() && self.lb_backend(cid).is_none())
             .cloned()
             .collect();
         let retained = existing_id.map(|id| &self.connections[&id].cids);
@@ -1553,6 +1693,17 @@ impl Router {
             self.metrics.cid_limit.inc();
             self.metrics.dropped("cid_limit", pending.datagrams.len());
             return None;
+        }
+        if let Some(id) = existing_id {
+            let hellos = &self.connections[&id].hellos;
+            let bytes: usize = hellos.values().map(Vec::len).sum();
+            if hellos.len() >= self.limits.cids_per_path
+                || bytes + pending.hello.len() > MAX_HELLO_BYTES_PER_PATH
+            {
+                self.metrics
+                    .dropped("clienthello_limit", pending.datagrams.len());
+                return None;
+            }
         }
         if existing_id.is_none() {
             if self.client_paths.get(pending.client_addr) >= self.limits.paths_per_client {
@@ -1575,7 +1726,7 @@ impl Router {
         timeout: Option<Duration>,
     ) -> Result<()> {
         let now = Instant::now();
-        let conn = self.connections.get_mut(&id).expect("indexed QUIC-LB path");
+        let conn = self.connections.get_mut(&id).expect("indexed path");
         if conn.expired(now, self.idle_timeout) {
             self.metrics.dropped("expired", pending.datagrams.len());
             return Ok(());
@@ -1593,6 +1744,8 @@ impl Router {
             )?;
         }
         conn.last_seen = now;
+        conn.hellos
+            .insert(pending.initial_dcid.clone(), pending.hello);
         self.add_cid_route(id, pending.initial_dcid);
         for cid in pending.client_cids {
             self.add_cid_route(id, cid);
@@ -1629,7 +1782,16 @@ impl Router {
         let addr = if lb_path { path_key.1 } else { addr };
         let existing_id = lb_path
             .then(|| self.lb_paths.get(&path_key).copied())
-            .flatten();
+            .flatten()
+            .or_else(|| {
+                // After a Retry the client repeats its ClientHello, using the
+                // CID that the backend gave it.
+                let id = *self.cid_routes.get(&pending.initial_dcid)?;
+                let conn = self.connections.get(&id)?;
+                (socket_addrs_equal(conn.client_addr, pending.client_addr)
+                    && socket_addrs_equal(conn.backend_addr, addr))
+                .then_some(id)
+            });
         let conn_id = existing_id.unwrap_or(self.next_connection_id);
         let Some(requested_cids) = self.check_registration(&pending, existing_id, conn_id) else {
             return Ok(());
@@ -1654,6 +1816,12 @@ impl Router {
         self.connections.insert(
             conn_id,
             Connection {
+                backend_addr: addr,
+                hellos: if pending.hello.is_empty() {
+                    AcceptedHellos::new()
+                } else {
+                    AcceptedHellos::from([(pending.initial_dcid.clone(), pending.hello)])
+                },
                 backend_socket: backend_socket.clone(),
                 backend_writer: None,
                 backend_task,
@@ -2276,12 +2444,14 @@ mod tests {
         router.limits.cids_per_path = 2;
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
         for scid in [b"client01".as_slice(), b"client02", b"client01"] {
-            let packet = long_packet_with_cids(b"original", scid);
+            let mut packet = long_packet_with_cids(b"original", scid);
+            packet[0] = 0xe0;
             router.handle_datagram(peer, &packet, &tx).await?;
             assert_eq!(receive_backend_packet(&backend).await?, packet);
         }
         for n in 0..128u64 {
-            let packet = long_packet_with_cids(b"original", &n.to_be_bytes());
+            let mut packet = long_packet_with_cids(b"original", &n.to_be_bytes());
+            packet[0] = 0xe0;
             router.handle_datagram(peer, &packet, &tx).await?;
             assert_eq!(receive_backend_packet(&backend).await?, packet);
             assert!(router.cid_routes.get(&n.to_be_bytes()).is_none());
@@ -3006,6 +3176,199 @@ mod tests {
         Ok(())
     }
 
+    /// Router where only `www.example` is allowed, sharing its backend with
+    /// `admin.example`.
+    async fn acl_fixture(codec: Option<&quic_lb::Codec>) -> Result<(Router, UdpSocket)> {
+        let backend = UdpSocket::bind("127.0.0.1:0").await?;
+        let addr = backend.local_addr()?;
+        let mut config = make_config(&format!(
+            r#"
+            rules: < regex: "admin[.]example" acl: < default_action: DROP >
+                     backend: < proxy: < addr: "{addr}" > > >
+            rules: < regex: "www[.]example" backend: < proxy: < addr: "{addr}" > > >
+            default: < backend: < null: <> > >
+        "#
+        ))
+        .await?;
+        if let Some(codec) = codec {
+            config.quic_lb.push(LbConfig {
+                codec: codec.clone(),
+                servers: HashMap::from([(123, addr)]),
+            });
+        }
+        let router = Router::new(Arc::new(config), Duration::from_secs(60));
+        Ok((router, backend))
+    }
+
+    #[tokio::test]
+    async fn known_cids_do_not_exempt_new_clienthellos_from_acl() -> Result<()> {
+        let (mut router, backend) = acl_fixture(None).await?;
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let peer = "127.0.0.1:40001".parse()?;
+        let www = minimal_clienthello_sni("www.example");
+        let admin = minimal_clienthello_sni("admin.example");
+        let packet = |dcid: &[u8], number, offset: usize, data: &[u8]| {
+            protected_initial_packet_with_key_dcid(
+                dcid,
+                b"",
+                &crypto_frame(offset as u64, data),
+                dcid,
+                number,
+            )
+        };
+        let first = packet(b"initial1", 0, 0, &www);
+        router.handle_datagram(peer, &first, &tx).await?;
+        assert_eq!(receive_backend_packet(&backend).await?, first);
+        router.add_cid_route(0, b"backend1".to_vec());
+
+        // Retransmissions, also partial ones, acknowledgements, and Initials
+        // using the original keys with the backend's CID still work.
+        let allowed = [
+            first.clone(),
+            packet(b"initial1", 1, 20, &www[20..]),
+            packet(b"initial1", 2, www.len(), b"more"),
+            protected_initial_packet_with_key_dcid(b"initial1", b"", &[1], b"initial1", 3),
+            protected_initial_packet_with_key_dcid(b"backend1", b"", &[1], b"initial1", 4),
+        ];
+        for packet in &allowed {
+            router.handle_datagram(peer, packet, &tx).await?;
+            assert_eq!(&receive_backend_packet(&backend).await?, packet);
+        }
+
+        let mut coalesced = opaque_long_packet(b"initial1", QUIC_PACKET_TYPE_HANDSHAKE);
+        coalesced.extend(packet(b"initial1", 5, 0, &admin));
+        let mut other_cid = opaque_long_packet(b"initial1", QUIC_PACKET_TYPE_HANDSHAKE);
+        other_cid.extend(packet(b"initial9", 5, 0, &www));
+        let mut other_version = packet(b"initial1", 5, 0, &admin);
+        other_version[1..5].copy_from_slice(&0x6b33_43cf_u32.to_be_bytes());
+        // The backend may recover a packet number that we can't.
+        let unreadable = protected_initial_packet_with_key_dcid(
+            b"initial1",
+            b"",
+            &crypto_frame(0, &admin),
+            b"wrongkey",
+            6,
+        );
+        for (packet, reason, count) in [
+            (packet(b"initial1", 5, 0, &admin), "clienthello_mismatch", 1),
+            (
+                packet(b"initial1", 5, 20, &admin[20..]),
+                "clienthello_mismatch",
+                2,
+            ),
+            (coalesced, "clienthello_mismatch", 3),
+            (unreadable, "clienthello_mismatch", 4),
+            (other_cid, "coalesced_cid_mismatch", 1),
+            (other_version, "unsupported_packet", 1),
+            // A CID chosen by the backend is no better.
+            (packet(b"backend1", 5, 0, &admin), "null_backend", 1),
+        ] {
+            router.handle_datagram(peer, &packet, &tx).await?;
+            assert_backend_empty(&backend);
+            let drops = router.metrics.drops.with_label_values(&[reason]).get();
+            assert_eq!(drops, count, "{reason}");
+        }
+        assert_eq!(router.connections.len(), 1);
+        router.connections[&0].backend_task.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn conflicting_clienthello_fragments_are_not_forwarded() -> Result<()> {
+        let (mut router, backend) = acl_fixture(None).await?;
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let peer = "127.0.0.1:40001".parse()?;
+        let www = minimal_clienthello_sni("www.example");
+        let mut conflict = www.clone();
+        *conflict.last_mut().unwrap() ^= 1;
+        for (offset, data) in [(20u64, &conflict[20..]), (0, &www[..])] {
+            // Hold back the start, so that the first packet stays pending.
+            let packet = protected_initial_packet(b"initial1", b"", &crypto_frame(offset, data));
+            router.handle_datagram(peer, &packet, &tx).await?;
+        }
+        assert_backend_empty(&backend);
+        assert!(router.connections.is_empty());
+        assert!(router.pending.is_empty());
+        let drops = &router.metrics.drops;
+        assert_eq!(drops.with_label_values(&["clienthello_mismatch"]).get(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fragmented_clienthello_after_retry_stays_on_path() -> Result<()> {
+        let codec = quic_lb::Codec::new(0, &[0x55; 16])?;
+        let lb_cid = routable_packet(&codec, 123, 1)[1..=quic_lb::CID_LEN].to_vec();
+        for (codec, retry_cid) in [
+            (None, b"retrycid".to_vec()),
+            (Some(&codec), b"retrycid".to_vec()),
+            (Some(&codec), lb_cid),
+        ] {
+            let client = UdpSocket::bind("127.0.0.1:0").await?;
+            let peer = client.local_addr()?;
+            let (mut router, backend) = acl_fixture(codec).await?;
+            let (tx, _rx) = tokio::sync::mpsc::channel(8);
+            let www = minimal_clienthello_sni("www.example");
+            let first = protected_initial_packet(b"initial1", b"", &crypto_frame(0, &www));
+            router.handle_datagram(peer, &first, &tx).await?;
+            assert_eq!(receive_backend_packet(&backend).await?, first);
+
+            let mut retry = long_packet_with_cids(b"", &retry_cid);
+            retry[0] = 0xf0;
+            retry.extend_from_slice(b"token-and-tag-placeholder");
+            let packet = router.packet_pool.copy_packet(&retry);
+            let mut sockets = ProxySockets::new("127.0.0.1:0".parse()?)?;
+            let datagram = BackendDatagram { conn_id: 0, packet };
+            router.handle_backend_datagram(&mut sockets, datagram)?;
+
+            let a = protected_initial_packet(&retry_cid, b"", &crypto_frame(0, &www[..30]));
+            let b = protected_initial_packet(&retry_cid, b"", &crypto_frame(30, &www[30..]));
+            router.handle_datagram(peer, &a, &tx).await?;
+            router.handle_datagram(peer, &b, &tx).await?;
+            assert_eq!(receive_backend_packet(&backend).await?, a);
+            assert_eq!(receive_backend_packet(&backend).await?, b);
+            // Retransmitting only a part doesn't need the rest again.
+            router.handle_datagram(peer, &b, &tx).await?;
+            assert_eq!(receive_backend_packet(&backend).await?, b);
+            assert_eq!(router.connections.len(), 1);
+            router.connections[&0].backend_task.abort();
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn quic_lb_cids_do_not_exempt_new_clienthellos_from_acl() -> Result<()> {
+        let codec = quic_lb::Codec::new(0, &[0x55; 16])?;
+        let (mut router, backend) = acl_fixture(Some(&codec)).await?;
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let peer = "127.0.0.1:40001".parse()?;
+        let migrated = routable_packet(&codec, 123, 1);
+        let cid = &migrated[1..=quic_lb::CID_LEN];
+        let admin = crypto_frame(0, &minimal_clienthello_sni("admin.example"));
+        let denied = protected_initial_packet(cid, b"", &admin);
+        let mut coalesced = opaque_long_packet(cid, QUIC_PACKET_TYPE_HANDSHAKE);
+        coalesced.extend(&denied);
+        let old_keys = protected_initial_packet_with_key_dcid(cid, b"", &[1], b"original", 1);
+
+        // Without a path, and then with one.
+        for paths in [0, 1] {
+            for packet in [&denied, &coalesced] {
+                router.handle_datagram(peer, packet, &tx).await?;
+            }
+            if paths == 0 {
+                router.handle_datagram(peer, &old_keys, &tx).await?;
+            }
+            assert_backend_empty(&backend);
+            assert_eq!(router.connections.len(), paths);
+            for packet in [&migrated, &old_keys] {
+                router.handle_datagram(peer, packet, &tx).await?;
+                assert_eq!(&receive_backend_packet(&backend).await?, packet);
+            }
+        }
+        assert_eq!(router.connections.len(), 1);
+        router.connections[&0].backend_task.abort();
+        Ok(())
+    }
+
     #[tokio::test]
     async fn cid_collisions_preserve_owner_during_registration_and_cleanup() -> Result<()> {
         for quic_lb_enabled in [false, true] {
@@ -3436,6 +3799,8 @@ default: <
         router.connections.insert(
             conn_id,
             Connection {
+                backend_addr: "127.0.0.1:9".parse()?,
+                hellos: AcceptedHellos::new(),
                 backend_socket,
                 backend_writer: None,
                 backend_task: tokio::spawn(async {}),
@@ -3491,6 +3856,8 @@ default: <
         router.connections.insert(
             conn_id,
             Connection {
+                backend_addr: "127.0.0.1:9".parse()?,
+                hellos: AcceptedHellos::new(),
                 backend_socket,
                 backend_writer: None,
                 backend_task: tokio::spawn(async {}),
@@ -3550,6 +3917,8 @@ default: <
         router.connections.insert(
             conn_id,
             Connection {
+                backend_addr: "127.0.0.1:9".parse()?,
+                hellos: AcceptedHellos::new(),
                 backend_socket,
                 backend_writer: None,
                 backend_task: tokio::spawn(async {}),
