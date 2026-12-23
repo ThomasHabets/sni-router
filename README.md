@@ -114,9 +114,15 @@ So for an ACL to protect a site, do at least one of:
   This requires the backend to see the SNI, so it doesn't work with
   `frontend_tls`.
 * Have the backend check the client address itself.
+* Have the backend simply not be able to answer requests for other hosts.
 
 This also applies to `frontend_tls` rules requiring client certificates with
 `mtls_ca`.
+
+In other words, it's your responsibility to set up an environment such that it's
+not possible for an attacker to set up the connection with a lax ACL and no
+mTLS, but be routed to a backend that handles both this "public" host, and one
+that should be more locked down. Keep backends separated.
 
 ## TCP metrics
 
