@@ -2,6 +2,7 @@
 
 * One logical change per commit
 * Never vendor dependencies
+* Try to be portable, not adding Linux-specific things.
 
 ## Commit messages
 

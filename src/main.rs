@@ -1781,6 +1781,90 @@ fn bind_tcp_listener(addr: std::net::SocketAddr) -> Result<std::net::TcpListener
     Ok(socket.into())
 }
 
+/// Call before starting threads: bind has no directory-fd variant, so we
+/// temporarily change the process working directory and creation mask.
+fn bind_unix_listener(
+    path: &std::path::Path,
+    perms: u32,
+    group_name: Option<&str>,
+) -> Result<std::os::unix::net::UnixDatagram> {
+    use nix::fcntl::{AtFlags, OFlag, open};
+    use nix::sys::stat::{Mode, SFlag, fstat, fstatat, umask};
+    use nix::unistd::{Group, UnlinkatFlags, fchdir, fchownat, geteuid, linkat, unlinkat};
+
+    if perms & !0o777 != 0 {
+        bail!("Unix perms must only set ugo (0777 maximum)");
+    }
+    let group = group_name
+        .map(|name| Group::from_name(name)?.ok_or_else(|| anyhow!("group not found: {name}")))
+        .transpose()?;
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let name = path.file_name().context("missing Unix socket name")?;
+    let flags = OFlag::O_DIRECTORY | OFlag::O_CLOEXEC | OFlag::O_RDONLY;
+    let cwd = open(".", flags, Mode::empty())?;
+    let dest = open(parent, flags, Mode::empty())?;
+    // Never recursively clean up a path that the parent owner can replace.
+    fchdir(&dest)?;
+    let staging = tempfile::Builder::new()
+        .prefix(".s")
+        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+        .tempdir_in(".");
+    fchdir(&cwd)?;
+    let staging = staging?.keep();
+    let staging_name = staging
+        .file_name()
+        .context("missing staging directory name")?;
+    let result = (|| -> Result<_> {
+        let dir = nix::fcntl::openat(
+            &dest,
+            staging_name,
+            flags | OFlag::O_NOFOLLOW,
+            Mode::empty(),
+        )?;
+        let meta = fstat(&dir)?;
+        if meta.st_uid != geteuid().as_raw() || meta.st_mode & 0o777 != 0o700 {
+            bail!("unsafe Unix socket staging directory");
+        }
+        fchdir(&dir)?;
+        let old = umask(Mode::from_bits_truncate(0o777 & !perms));
+        let bound = std::os::unix::net::UnixDatagram::bind("s");
+        umask(old);
+        fchdir(&cwd)?;
+        let listener = bound.context("binding Unix datagram socket")?;
+        let publish = (|| -> Result<()> {
+            listener.set_nonblocking(true)?;
+            let nofollow = AtFlags::AT_SYMLINK_NOFOLLOW;
+            // Inherited default ACLs can override the creation mask.
+            if fstatat(&dir, "s", nofollow)?.st_mode & 0o777 != perms {
+                bail!("Unix socket permissions differ from requested mode");
+            }
+            if let Some(group) = group {
+                fchownat(&dir, "s", None, Some(group.gid), nofollow)?;
+            }
+            if let Ok(meta) = fstatat(&dest, name, nofollow)
+                && meta.st_mode & SFlag::S_IFMT.bits() == SFlag::S_IFSOCK.bits()
+            {
+                unlinkat(&dest, name, UnlinkatFlags::NoRemoveDir)?;
+            }
+            linkat(&dir, "s", &dest, name, AtFlags::empty())?;
+            Ok(())
+        })();
+        unlinkat(&dir, "s", UnlinkatFlags::NoRemoveDir)?;
+        publish?;
+        Ok(listener)
+    })();
+    if let Err(e) = unlinkat(&dest, staging_name, UnlinkatFlags::RemoveDir) {
+        warn!(
+            "Removing socket staging directory {}: {e}",
+            staging.display()
+        );
+    }
+    result.with_context(|| format!("setting up Unix socket {}", path.display()))
+}
+
 /// A bound listener, not yet registered with a Tokio runtime.
 enum BoundListener {
     Tcp(std::net::TcpListener),
@@ -1807,45 +1891,7 @@ fn main() -> Result<()> {
         .init();
     info!("SNI Router {}", version::version_string());
     let listener = if let Some(path) = opt.listen_unix_datagram.as_ref() {
-        use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-
-        if opt.unix_perms & !0o777 != 0 {
-            return Err(anyhow!("Unix perms must only set ugo (0777 maximum)"));
-        }
-
-        // Socket descriptor permissions need not control the filesystem node.
-        // Prepare it in a private directory on the same filesystem, then
-        // publish it without overwriting a file or following a symlink.
-        let parent = path
-            .parent()
-            .filter(|dir| !dir.as_os_str().is_empty())
-            .unwrap_or_else(|| std::path::Path::new("."));
-        let staging = tempfile::Builder::new()
-            .prefix(".s")
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir_in(parent)
-            .with_context(|| format!("creating private directory for {}", path.display()))?;
-        let node = staging.path().join("s");
-        let listener = std::os::unix::net::UnixDatagram::bind(&node)
-            .with_context(|| format!("binding Unix datagram socket for {}", path.display()))?;
-        listener.set_nonblocking(true)?;
-        if let Some(group_name) = &opt.unix_group {
-            let group = nix::unistd::Group::from_name(group_name)?
-                .ok_or_else(|| anyhow::anyhow!("group not found: {group_name}"))?;
-            nix::unistd::chown(&node, None, Some(group.gid))
-                .with_context(|| format!("setting group {group_name} on {}", path.display()))?;
-        }
-        std::fs::set_permissions(&node, std::fs::Permissions::from_mode(opt.unix_perms))
-            .with_context(|| format!("setting permissions on {}", path.display()))?;
-
-        if let Ok(meta) = std::fs::symlink_metadata(path)
-            && meta.file_type().is_socket()
-        {
-            std::fs::remove_file(path)
-                .with_context(|| format!("removing old socket {}", path.display()))?;
-        }
-        std::fs::hard_link(&node, path)
-            .with_context(|| format!("publishing Unix datagram socket {}", path.display()))?;
+        let listener = bind_unix_listener(path, opt.unix_perms, opt.unix_group.as_deref())?;
         debug!("Listening on unix datagram {}", path.display());
         BoundListener::UnixDatagram(listener)
     } else {
