@@ -15,6 +15,7 @@ default = ["hickory-resolver"]
 hickory-resolver = ["dep:hickory-resolver"]
 
 [dependencies]
+tempfile = "3.27.0"
 aes = "0.8"
 anyhow = "1.0.102"
 caps = "0.5.6"
@@ -42,7 +43,6 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 
 [dev-dependencies]
-tempfile = "3.27.0"
 tokio = { version = "1.52.3", features = [ "sync", "process"] }
 
 [build-dependencies]

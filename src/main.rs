@@ -1815,52 +1815,45 @@ fn main() -> Result<()> {
         .init();
     info!("SNI Router {}", version::version_string());
     let listener = if let Some(path) = opt.listen_unix_datagram.as_ref() {
-        // Remove existing socket if and only if it's a socket.
-        //
-        // If it exists but is not a socket, then it could be a symlink. In
-        // that case sure, go ahead. It won't work unless the symlink is
-        // dangling, but traversing symlinks to delete the destination
-        // sounds dangerous. The user is on their own if they want to do
-        // that.
-        if let Ok(meta) = std::fs::symlink_metadata(path) {
-            use std::os::unix::fs::FileTypeExt; // for is_socket()
-            if meta.file_type().is_socket()
-                && let Err(e) = std::fs::remove_file(path)
-            {
-                warn!("Failed to remove old socket {}: {e}", path.display());
-            }
-        }
+        use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 
         if opt.unix_perms & !0o777 != 0 {
             return Err(anyhow!("Unix perms must only set ugo (0777 maximum)"));
         }
-        let listener = std::os::unix::net::UnixDatagram::bind(path)
-            .with_context(|| format!("listening on unix datagram {}", path.display()))?;
+
+        // Socket descriptor permissions need not control the filesystem node.
+        // Prepare it in a private directory on the same filesystem, then
+        // publish it without overwriting a file or following a symlink.
+        let parent = path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        let staging = tempfile::Builder::new()
+            .prefix(".s")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in(parent)
+            .with_context(|| format!("creating private directory for {}", path.display()))?;
+        let node = staging.path().join("s");
+        let listener = std::os::unix::net::UnixDatagram::bind(&node)
+            .with_context(|| format!("binding Unix datagram socket for {}", path.display()))?;
         listener.set_nonblocking(true)?;
-
-        // Set permissions.
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::symlink_metadata(path)?.permissions();
-            perms.set_mode(opt.unix_perms);
-            std::fs::set_permissions(path, perms.clone())
-                .context(format!("chmod {perms:?} on {}", path.display()))?;
-        }
-
-        // Set group.
         if let Some(group_name) = &opt.unix_group {
             let group = nix::unistd::Group::from_name(group_name)?
                 .ok_or_else(|| anyhow::anyhow!("group not found: {group_name}"))?;
-            nix::unistd::chown(
-                path,
-                None,
-                Some(nix::unistd::Gid::from_raw(group.gid.as_raw())),
-            )
-            .context(format!(
-                "chown {} with group {group_name} ({group:?})",
-                path.display()
-            ))?;
+            nix::unistd::chown(&node, None, Some(group.gid))
+                .with_context(|| format!("setting group {group_name} on {}", path.display()))?;
         }
+        std::fs::set_permissions(&node, std::fs::Permissions::from_mode(opt.unix_perms))
+            .with_context(|| format!("setting permissions on {}", path.display()))?;
+
+        if let Ok(meta) = std::fs::symlink_metadata(path)
+            && meta.file_type().is_socket()
+        {
+            std::fs::remove_file(path)
+                .with_context(|| format!("removing old socket {}", path.display()))?;
+        }
+        std::fs::hard_link(&node, path)
+            .with_context(|| format!("publishing Unix datagram socket {}", path.display()))?;
         debug!("Listening on unix datagram {}", path.display());
         BoundListener::UnixDatagram(listener)
     } else {
