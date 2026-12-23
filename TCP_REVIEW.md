@@ -39,3 +39,8 @@ handoffs. Cover slow clients and capacity recovery in regression tests.
 ### No idle connection timeout
 
 There's a full connection timeout, but no idle timeout.
+
+### We pre-allocate room for ClientHello
+
+`ensure_bytes_available` preallocates up to 64KiB from just 5 bytes. But then
+again it's not hard to send the 64KiB, too, so is it really that bad?

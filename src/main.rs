@@ -711,6 +711,14 @@ async fn pass_fd_over_uds(
 
 /// Convert a fd received over unix socket to tokio `TcpStream`.
 fn tcp_stream_from_received_fd(fd: OwnedFd) -> std::io::Result<tokio::net::TcpStream> {
+    use nix::sys::stat::{SFlag, fstat};
+
+    if fstat(&fd)?.st_mode & SFlag::S_IFMT.bits() != SFlag::S_IFSOCK.bits() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "passed fd is not a socket",
+        ));
+    }
     let stream = unsafe { std::net::TcpStream::from_raw_fd(fd.into_raw_fd()) };
     stream.set_nonblocking(true)?;
     tokio::net::TcpStream::from_std(stream)
