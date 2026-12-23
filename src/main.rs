@@ -1515,7 +1515,7 @@ async fn route_and_connect(
                     if !rule.re.is_match(&sni) {
                         continue;
                     }
-                    trace!("id={id} SNI {sni} matched rule {rule:?}");
+                    trace!("id={id} SNI {sni:?} matched rule {rule:?}");
                     match acl_action(&rule.acl, &peer) {
                         protos::AclAction::Unspecified => {
                             error!("Loaded config with ACL with unspecified action");
@@ -1523,7 +1523,7 @@ async fn route_and_connect(
                         }
                         protos::AclAction::Continue => continue,
                         protos::AclAction::Drop => {
-                            return Err(anyhow!("rejected by ACL to {sni} (rule {})", rule.re));
+                            return Err(anyhow!("rejected by ACL to {sni:?} (rule {})", rule.re));
                         }
                         protos::AclAction::Accept => {}
                     }
@@ -1602,7 +1602,7 @@ async fn handle_conn(
         tokio::select! {
             res = fut => { res },
             () = to => {
-                Err(anyhow!("Connection to SNI {} timed out", routed.sni.unwrap_or("<no SNI>".to_string())))
+                Err(anyhow!("Connection to SNI {:?} timed out", routed.sni.as_deref().unwrap_or("<no SNI>")))
             }
         }
     } else {
@@ -2423,6 +2423,23 @@ handshake_timeout_ms: 1234
         let _client = tokio::net::TcpStream::connect(listener.local_addr()?).await?;
         let (stream, _) = listener.accept().await?;
         route_and_connect(0, stream, clienthello_record(sni), config).await
+    }
+
+    #[tokio::test]
+    async fn acl_rejection_escapes_client_supplied_sni() -> Result<()> {
+        let config = make_config(
+            r#"
+rules: < regex: "[^.]+[.]example" acl: < default_action: DROP > backend: < null: <> > >
+default: < backend: < null: <> > >
+"#,
+        )?;
+        let Err(error) = route_sni(&config, "x\r\nforged log line.example").await else {
+            panic!("ACL accepted connection");
+        };
+        let error = format!("{error:#}");
+        assert!(error.contains(r"x\r\nforged"), "{error}");
+        assert!(!error.contains(['\r', '\n']), "{error}");
+        Ok(())
     }
 
     #[tokio::test]
