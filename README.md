@@ -92,6 +92,29 @@ default: <
 >
 ```
 
+## ACLs and backends shared between names
+
+An ACL matches client addresses, but which rule's ACL applies is chosen by the
+SNI, and the SNI is whatever the client claims. The router does not check it
+against the HTTP `Host` header or `:authority`.
+
+For example, say that `admin.example.com` only accepts `192.168.0.0/16`,
+`www.example.com` accepts everyone, and both use the same backend. Then anyone
+can connect with SNI `www.example.com` and request `Host: admin.example.com`.
+The same goes for a backend reachable through the `default` rule.
+
+So for an ACL to protect a site, do at least one of:
+
+* Give the site a backend that no less restricted rule, including `default`,
+  leads to.
+* Have the backend reject requests where the HTTP host doesn't match the SNI.
+  This requires the backend to see the SNI, so it doesn't work with
+  `frontend_tls`.
+* Have the backend check the client address itself.
+
+This also applies to `frontend_tls` rules requiring client certificates with
+`mtls_ca`.
+
 ## TCP metrics
 
 The TCP `sni-router` collects Prometheus metrics and can push them to a gateway
