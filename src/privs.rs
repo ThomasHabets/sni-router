@@ -32,12 +32,19 @@ pub(crate) fn sni_drop(dirs: &[&std::path::Path], write_keylogfile: bool) -> Res
         if let Ok(k) = std::env::var("SSLKEYLOGFILE")
             && write_keylogfile
         {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
             let keylogfile = std::path::PathBuf::from(k);
-            // Create it if it doesn't exist.
-            let _ = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&keylogfile);
+            let file = std::fs::OpenOptions::new()
+                .append(true)
+                .create(true)
+                .mode(0o600)
+                .open(&keylogfile)
+                .context("opening SSLKEYLOGFILE")?;
+            // Creation mode does not apply to an existing log.
+            if file.metadata()?.permissions().mode() & 0o077 != 0 {
+                return Err(anyhow!("SSLKEYLOGFILE must be private (chmod 600)"));
+            }
             ruleset =
                 ruleset.add_rules(path_beneath_rules(&[keylogfile], AccessFs::from_write(abi)))?;
         }
