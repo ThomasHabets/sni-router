@@ -137,6 +137,21 @@ TCP backend names are resolved for each new connection. HTTP/3 backend names
 are resolved when loading the configuration; send SIGHUP to refresh their
 configured addresses. Existing connections retain their selected backend.
 
+## Privileges
+
+Both routers bind their listening socket, then drop all capabilities and enter
+a Landlock sandbox before starting any other thread. If started as root:
+
+* Backend `pass` sockets must be writable by the router's user or group without
+  relying on `CAP_DAC_OVERRIDE`.
+* The kernel only autoloads the kTLS module for processes with
+  `CAP_NET_ADMIN`, so load it at boot if using frontend or backend TLS, e.g.
+  with `echo tls > /etc/modules-load.d/tls.conf`.
+
+`--restrict-dirs` applies to everything the router opens after startup,
+including files used by the system resolver when built with
+`--no-default-features`.
+
 ## Frontend TLS
 
 Remaining TCP correctness issues and hardening work are tracked in

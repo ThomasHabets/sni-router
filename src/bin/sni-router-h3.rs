@@ -421,14 +421,19 @@ struct ProxySockets {
 }
 
 impl ProxySockets {
-    fn new(client_listen: SocketAddr) -> Result<Self> {
+    /// Take ownership of a nonblocking socket. Must be called in a runtime.
+    fn from_std(client: std::net::UdpSocket) -> Result<Self> {
         Ok(Self {
             client: Arc::new(
-                bind_udp_socket(client_listen, true)
-                    .with_context(|| format!("listening on UDP {client_listen}"))?,
+                UdpSocket::from_std(client).context("converting UDP socket to tokio")?,
             ),
             writer: None,
         })
+    }
+
+    #[cfg(test)]
+    fn new(client_listen: SocketAddr) -> Result<Self> {
+        Self::from_std(bind_std_udp_socket(client_listen, true)?)
     }
 
     fn client_addr(&self) -> Result<SocketAddr> {
@@ -1829,6 +1834,12 @@ async fn mainloop(
 }
 
 fn bind_udp_socket(addr: SocketAddr, dual_stack: bool) -> Result<UdpSocket> {
+    UdpSocket::from_std(bind_std_udp_socket(addr, dual_stack)?)
+        .context("converting UDP socket to tokio")
+}
+
+/// Bind a nonblocking UDP socket without needing a Tokio runtime.
+fn bind_std_udp_socket(addr: SocketAddr, dual_stack: bool) -> Result<std::net::UdpSocket> {
     let domain = if addr.is_ipv4() {
         Domain::IPV4
     } else {
@@ -1847,11 +1858,12 @@ fn bind_udp_socket(addr: SocketAddr, dual_stack: bool) -> Result<UdpSocket> {
     socket
         .set_nonblocking(true)
         .context("setting UDP socket nonblocking")?;
-    UdpSocket::from_std(socket.into()).context("converting UDP socket to tokio")
+    Ok(socket.into())
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+// Not `#[tokio::main]`: that starts worker threads before the body runs, and
+// privileges are dropped per thread.
+fn main() -> Result<()> {
     let opt = Opt::parse();
 
     tracing_subscriber::fmt()
@@ -1861,8 +1873,8 @@ async fn main() -> Result<()> {
         .init();
     info!("HTTP/3 SNI Router {}", version::version_string());
 
-    let sockets = ProxySockets::new(opt.listen)?;
-    debug!("Listening on UDP {}", sockets.client_addr()?);
+    let client = bind_std_udp_socket(opt.listen, true)
+        .with_context(|| format!("listening on UDP {}", opt.listen))?;
 
     privs::h3_drop(
         &opt.restrict_dirs
@@ -1870,6 +1882,18 @@ async fn main() -> Result<()> {
             .map(std::path::PathBuf::as_path)
             .collect::<Vec<_>>(),
     )?;
+    // Every thread started from here on inherits the restrictions.
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("starting Tokio runtime")?
+        .block_on(run(opt, client))
+}
+
+/// Serve traffic. Privileges must already have been dropped.
+async fn run(opt: Opt, client: std::net::UdpSocket) -> Result<()> {
+    let sockets = ProxySockets::from_std(client)?;
+    debug!("Listening on UDP {}", sockets.client_addr()?);
 
     resolver::start_hosts_reload()?;
     let runtime = tokio::runtime::Handle::current();

@@ -16,6 +16,7 @@ pub(crate) fn sni_drop(dirs: &[&std::path::Path], write_keylogfile: bool) -> Res
         Scope, path_beneath_rules,
     };
 
+    ensure_single_threaded()?;
     drop_caps()?;
 
     let abi = ABI::V6;
@@ -98,6 +99,7 @@ pub(crate) fn h3_drop(dirs: &[&std::path::Path]) -> Result<()> {
         path_beneath_rules,
     };
 
+    ensure_single_threaded()?;
     drop_caps()?;
 
     let abi = ABI::V6;
@@ -131,6 +133,23 @@ pub(crate) fn h3_drop(dirs: &[&std::path::Path]) -> Result<()> {
         ),
     }
 
+    Ok(())
+}
+
+/// Capabilities, `no_new_privs` and Landlock apply to the calling thread and
+/// threads it later creates. Refuse to leave existing threads unrestricted.
+fn ensure_single_threaded() -> Result<()> {
+    match std::fs::read_dir("/proc/self/task") {
+        Ok(tasks) => {
+            let threads = tasks.count();
+            if threads != 1 {
+                return Err(anyhow!(
+                    "dropping privileges with {threads} threads running would leave some unrestricted"
+                ));
+            }
+        }
+        Err(e) => warn!("Unable to confirm that only one thread is running: {e}"),
+    }
     Ok(())
 }
 

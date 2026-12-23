@@ -1754,8 +1754,30 @@ async fn mainloop(
 
 const PROTO_DESCRIPTOR: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/descriptor.bin"));
 
-#[tokio::main]
-async fn main() -> Result<()> {
+/// Bind the listening TCP socket without needing a Tokio runtime.
+fn bind_tcp_listener(addr: std::net::SocketAddr) -> Result<std::net::TcpListener> {
+    let socket = socket2::Socket::new(
+        socket2::Domain::for_address(addr),
+        socket2::Type::STREAM,
+        Some(socket2::Protocol::TCP),
+    )?;
+    socket.set_reuse_address(true)?;
+    socket.bind(&addr.into())?;
+    // Same backlog as tokio::net::TcpListener::bind().
+    socket.listen(1024)?;
+    socket.set_nonblocking(true)?;
+    Ok(socket.into())
+}
+
+/// A bound listener, not yet registered with a Tokio runtime.
+enum BoundListener {
+    Tcp(std::net::TcpListener),
+    UnixDatagram(std::os::unix::net::UnixDatagram),
+}
+
+// Not `#[tokio::main]`: that starts worker threads before the body runs, and
+// privileges are dropped per thread.
+fn main() -> Result<()> {
     let opt = Opt::parse();
 
     // This is only needed for integration tests, that get multiple crypto
@@ -1791,8 +1813,9 @@ async fn main() -> Result<()> {
         if opt.unix_perms & !0o777 != 0 {
             return Err(anyhow!("Unix perms must only set ugo (0777 maximum)"));
         }
-        let listener = UnixDatagram::bind(path)
+        let listener = std::os::unix::net::UnixDatagram::bind(path)
             .with_context(|| format!("listening on unix datagram {}", path.display()))?;
+        listener.set_nonblocking(true)?;
 
         // Set permissions.
         {
@@ -1818,17 +1841,16 @@ async fn main() -> Result<()> {
             ))?;
         }
         debug!("Listening on unix datagram {}", path.display());
-        IngressListener::UnixDatagram(listener)
+        BoundListener::UnixDatagram(listener)
     } else {
         let listen = opt
             .listen
             .unwrap_or_else(|| "[::]:443".parse().expect("valid default listen address"));
-        let listener = tokio::net::TcpListener::bind(&listen)
-            .await
-            .context(format!("listening to {listen}"))?;
+        let listener =
+            bind_tcp_listener(listen).with_context(|| format!("listening to {listen}"))?;
         debug!("Listening on {}", listener.local_addr()?);
         set_nodelay(listener.as_raw_fd())?;
-        IngressListener::Tcp(listener)
+        BoundListener::Tcp(listener)
     };
     privs::sni_drop(
         &opt.restrict_dirs
@@ -1837,6 +1859,20 @@ async fn main() -> Result<()> {
             .collect::<Vec<_>>(),
         opt.allow_keylogging,
     )?;
+    // Every thread started from here on inherits the restrictions.
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("starting Tokio runtime")?
+        .block_on(run(opt, listener))
+}
+
+/// Serve traffic. Privileges must already have been dropped.
+async fn run(opt: Opt, listener: BoundListener) -> Result<()> {
+    let listener = match listener {
+        BoundListener::Tcp(l) => IngressListener::Tcp(tokio::net::TcpListener::from_std(l)?),
+        BoundListener::UnixDatagram(l) => IngressListener::UnixDatagram(UnixDatagram::from_std(l)?),
+    };
     resolver::start_hosts_reload()?;
     let (config, loader) = config_loader::Loader::start(opt.config, move |path| {
         load_config(path, opt.allow_keylogging)
