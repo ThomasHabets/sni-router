@@ -34,11 +34,17 @@ impl CidRoutes {
         removed
     }
 
-    pub(crate) fn match_prefix(&self, bytes: &[u8]) -> Option<usize> {
+    /// Find the longest CID that `bytes` starts with, and that belongs to an
+    /// acceptable connection.
+    pub(crate) fn match_prefix(
+        &self,
+        bytes: &[u8],
+        accept: impl Fn(usize) -> bool,
+    ) -> Option<usize> {
         self.by_length
             .range(..=bytes.len())
             .rev()
-            .find_map(|(len, routes)| routes.get(&bytes[..*len]).copied())
+            .find_map(|(len, routes)| routes.get(&bytes[..*len]).copied().filter(|id| accept(*id)))
     }
 }
 
@@ -52,12 +58,16 @@ mod tests {
         routes.insert(b"abc".to_vec(), 1);
         routes.insert(b"abcdef".to_vec(), 2);
         routes.insert(b"unrelated".to_vec(), 3);
-        assert_eq!(routes.match_prefix(b"abcdef-payload"), Some(2));
-        assert_eq!(routes.match_prefix(b"abc-other"), Some(1));
-        assert_eq!(routes.match_prefix(b"ab"), None);
-        assert_eq!(routes.match_prefix(b"unknown"), None);
+        assert_eq!(routes.match_prefix(b"abcdef-payload", |_| true), Some(2));
+        assert_eq!(
+            routes.match_prefix(b"abcdef-payload", |id| id != 2),
+            Some(1)
+        );
+        assert_eq!(routes.match_prefix(b"abc-other", |_| true), Some(1));
+        assert_eq!(routes.match_prefix(b"ab", |_| true), None);
+        assert_eq!(routes.match_prefix(b"unknown", |_| true), None);
         routes.remove(b"abcdef");
-        assert_eq!(routes.match_prefix(b"abcdef-payload"), Some(1));
+        assert_eq!(routes.match_prefix(b"abcdef-payload", |_| true), Some(1));
         assert!(!routes.by_length.contains_key(&6));
     }
 
@@ -69,12 +79,12 @@ mod tests {
         assert!(routes.insert(b"abc".to_vec(), 1));
         assert!(!routes.insert(b"abc".to_vec(), 3));
         assert_eq!(routes.get(b"abc"), Some(&1));
-        assert_eq!(routes.match_prefix(b"abc-payload"), Some(1));
+        assert_eq!(routes.match_prefix(b"abc-payload", |_| true), Some(1));
         assert_eq!(routes.remove(b"abc"), Some(1));
-        assert_eq!(routes.match_prefix(b"def-data"), Some(2));
+        assert_eq!(routes.match_prefix(b"def-data", |_| true), Some(2));
         routes.remove(b"def");
         assert!(routes.by_length.is_empty());
         assert!(!routes.insert(vec![], 4));
-        assert_eq!(routes.match_prefix(b"anything"), None);
+        assert_eq!(routes.match_prefix(b"anything", |_| true), None);
     }
 }

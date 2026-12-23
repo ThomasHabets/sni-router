@@ -300,8 +300,14 @@ other QUIC versions, which can't be inspected.
 Multiple connections may share a client address and port, but ambiguous
 unknown-CID packets are dropped until only one live connection remains.
 
-An already registered CID keeps its owner. New handshake registrations that
-claim another path's CID are dropped and counted with the `cid_collision` drop
+Short headers don't say how long the CID is, so they are matched against the
+start of known CIDs. Only CIDs chosen by backends are used for that. A client's
+initial destination CID is only looked up in long headers, and its source CIDs
+are not used for routing at all. CIDs belonging to a different client address
+are ignored, so other clients can't interfere with the peer affinity above.
+
+An already registered CID keeps its owner. New handshakes with an initial
+destination CID in use by another path are dropped and counted with the `cid_collision` drop
 reason. Conflicting aliases observed on established paths are ignored; repeated
 registration by the same owner is allowed.
 
@@ -353,7 +359,7 @@ positive integers and can be changed with command-line flags:
 | `--max-pending-handshakes` | 1024 | Simultaneous ClientHello reassemblies |
 | `--max-pending-handshakes-per-client` | 64 | Simultaneous ClientHello reassemblies per client |
 | `--max-pending-bytes` | 16777216 (16 MiB) | Total buffered Initial datagram bytes across pending handshakes |
-| `--max-cids-per-path` | 64 | Retained CIDs per backend path, including initial and learned IDs |
+| `--max-cids-per-path` | 64 | Retained CIDs per backend path: initial destination CIDs and those chosen by the backend |
 
 A client is one IPv4 address or one IPv6 /64, regardless of port. The per-client
 limits stop a single client from using up the global ones. Raise them if many

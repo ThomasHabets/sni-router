@@ -632,7 +632,6 @@ struct InitialHeader {
 #[derive(Debug)]
 struct DecryptedInitial {
     dcid: Vec<u8>,
-    scid: Vec<u8>,
     payload: Vec<u8>,
 }
 
@@ -856,7 +855,6 @@ fn decrypt_initial_packet_with_dcid(
 
     Ok(DecryptedInitial {
         dcid: header.cids.dcid,
-        scid: header.cids.scid,
         payload,
     })
 }
@@ -1079,7 +1077,6 @@ struct CompleteHello {
 struct PendingConnection {
     client_addr: SocketAddr,
     initial_dcid: Vec<u8>,
-    client_cids: HashSet<Vec<u8>>,
     datagrams: Vec<Vec<u8>>,
     buffered_bytes: usize,
     crypto: CryptoReassembly,
@@ -1094,7 +1091,6 @@ impl PendingConnection {
         Self {
             client_addr,
             initial_dcid,
-            client_cids: HashSet::new(),
             datagrams: Vec::new(),
             buffered_bytes: 0,
             crypto: CryptoReassembly::default(),
@@ -1153,7 +1149,11 @@ struct Router {
     idle_timeout: Duration,
     next_connection_id: usize,
     connections: HashMap<usize, Connection>,
+    /// CIDs that backends chose. Clients must not be able to add to this, since
+    /// short headers match any prefix.
     cid_routes: CidRoutes,
+    /// Initial DCIDs that clients chose. Only used in long headers.
+    initial_routes: HashMap<Vec<u8>, usize>,
     // A path retains its own upstream source port and reply destination.
     // Connections to one backend sharing a client address share this socket.
     lb_paths: HashMap<(SocketAddr, SocketAddr), usize>,
@@ -1176,6 +1176,7 @@ impl Router {
             next_connection_id: 0,
             connections: HashMap::new(),
             cid_routes: CidRoutes::default(),
+            initial_routes: HashMap::new(),
             lb_paths: HashMap::new(),
             client_routes: HashMap::new(),
             pending: HashMap::new(),
@@ -1264,7 +1265,7 @@ impl Router {
             debug!("dropping empty QUIC datagram from {peer}");
             return Ok(());
         }
-        let (long, conn_id) = match self.packet_connection_id(packet) {
+        let (long, conn_id) = match self.packet_connection_id(peer, packet) {
             Ok(route) => route,
             Err(e) => {
                 self.metrics.dropped("malformed", 1);
@@ -1295,10 +1296,7 @@ impl Router {
                 None => conn_id,
             };
             let conn = id.and_then(|id| self.connections.get(&id));
-            if conn.is_none_or(|conn| {
-                socket_addrs_equal(peer, conn.client_addr)
-                    && !conn.hellos.contains_key(&initial.dcid)
-            }) {
+            if conn.is_none_or(|conn| !conn.hellos.contains_key(&initial.dcid)) {
                 return self
                     .handle_initial(peer, packet, initial, backend_events)
                     .await;
@@ -1312,7 +1310,7 @@ impl Router {
                     self.metrics.dropped("expired", 1);
                     return Ok(());
                 }
-                return self.forward_established_client_datagram(id, peer, packet, None);
+                return self.forward_established_client_datagram(id, peer, packet);
             }
             // Clients can't migrate before the handshake completes.
             if is_initial {
@@ -1338,22 +1336,9 @@ impl Router {
                 .await;
         }
 
-        let Some(conn_id) = conn_id else {
-            return self.handle_unrouted_client_datagram(peer, packet, long);
-        };
-
-        let Some(conn) = self.connections.get(&conn_id) else {
-            return Ok(());
-        };
-        if socket_addrs_equal(peer, conn.client_addr) {
-            self.forward_established_client_datagram(conn_id, peer, packet, long)
-        } else {
-            self.metrics.dropped("unexpected_peer", 1);
-            debug!(
-                "dropping client datagram for connection id={conn_id} from unexpected peer {peer}; client={}",
-                conn.client_addr
-            );
-            Ok(())
+        match conn_id {
+            Some(id) => self.forward_established_client_datagram(id, peer, packet),
+            None => self.handle_unrouted_client_datagram(peer, packet, long),
         }
     }
 
@@ -1384,7 +1369,6 @@ impl Router {
         &mut self,
         peer: SocketAddr,
         packet: &[u8],
-        long: Option<LongPacketCids>,
         validate_initial: bool,
     ) -> Result<()> {
         let Some(id) = self.peer_connection_id(peer, Instant::now()) else {
@@ -1401,18 +1385,39 @@ impl Router {
             }
         }
         debug!("forwarding datagram by peer affinity peer={peer} connection id={id}");
-        self.forward_established_client_datagram(id, peer, packet, long)
+        self.forward_established_client_datagram(id, peer, packet)
     }
 
+    fn is_client(&self, conn_id: usize, peer: SocketAddr) -> bool {
+        self.connections
+            .get(&conn_id)
+            .is_some_and(|conn| socket_addrs_equal(conn.client_addr, peer))
+    }
+
+    /// Find the client's connection using this DCID in long headers.
+    fn long_header_route(&self, peer: SocketAddr, dcid: &[u8]) -> Option<usize> {
+        [self.cid_routes.get(dcid), self.initial_routes.get(dcid)]
+            .into_iter()
+            .flatten()
+            .copied()
+            .find(|id| self.is_client(*id, peer))
+    }
+
+    /// Find the client's connection by CID. Those of other clients are ignored,
+    /// so that they can't get in the way of routing by address.
     fn packet_connection_id(
         &self,
+        peer: SocketAddr,
         packet: &[u8],
     ) -> Result<(Option<LongPacketCids>, Option<usize>)> {
         let long = parse_long_packet_cids(packet)?;
-        let conn_id = if let Some(long) = long.as_ref() {
-            self.cid_routes.get(&long.dcid).copied()
-        } else {
-            self.match_short_header_route(packet)
+        let conn_id = match long.as_ref() {
+            Some(long) => self.long_header_route(peer, &long.dcid),
+            // Short headers don't say how long the CID is.
+            None => packet.get(1..).and_then(|bytes| {
+                self.cid_routes
+                    .match_prefix(bytes, |id| self.is_client(id, peer))
+            }),
         };
         Ok((long, conn_id))
     }
@@ -1480,7 +1485,7 @@ impl Router {
         long: Option<LongPacketCids>,
     ) -> Result<()> {
         let Some(long) = long else {
-            return self.forward_by_peer_affinity(peer, packet, None, false);
+            return self.forward_by_peer_affinity(peer, packet, false);
         };
         if long.version == QUIC_VERSION_1
             && matches!(
@@ -1488,7 +1493,7 @@ impl Router {
                 QUIC_PACKET_TYPE_HANDSHAKE | QUIC_PACKET_TYPE_ZERO_RTT
             )
         {
-            return self.forward_by_peer_affinity(peer, packet, Some(long), false);
+            return self.forward_by_peer_affinity(peer, packet, false);
         }
         if long.version != QUIC_VERSION_1 || long.packet_type != QUIC_PACKET_TYPE_INITIAL {
             self.metrics.dropped("unsupported_packet", 1);
@@ -1500,7 +1505,7 @@ impl Router {
         }
 
         debug!("Initial from {peer} did not decrypt as a new connection");
-        self.forward_by_peer_affinity(peer, packet, Some(long), true)
+        self.forward_by_peer_affinity(peer, packet, true)
     }
 
     /// Add an Initial to its pending handshake. Returns the `ClientHello` if
@@ -1510,7 +1515,6 @@ impl Router {
         peer: SocketAddr,
         packet: &[u8],
         pending_key: &(SocketAddr, Vec<u8>),
-        scid: Vec<u8>,
         crypto_frames: Vec<(u64, &[u8])>,
     ) -> std::result::Result<Option<CompleteHello>, &'static str> {
         let now = Instant::now();
@@ -1528,9 +1532,6 @@ impl Router {
             .pending_bytes
             .set(i64::try_from(self.pending_bytes).unwrap_or(i64::MAX));
         pending.last_seen = now;
-        if !scid.is_empty() {
-            pending.client_cids.insert(scid);
-        }
         for (offset, data) in crypto_frames {
             pending
                 .crypto
@@ -1598,8 +1599,7 @@ impl Router {
             self.metrics.dropped("pending_bytes_limit", 1);
             return Ok(());
         }
-        let progress =
-            self.buffer_initial(peer, packet, &pending_key, decrypted.scid, crypto_frames);
+        let progress = self.buffer_initial(peer, packet, &pending_key, crypto_frames);
         let CompleteHello { sni, bytes: hello } = match progress {
             Ok(Some(progress)) => progress,
             Ok(None) => {
@@ -1640,31 +1640,23 @@ impl Router {
         conn_id: usize,
         peer: SocketAddr,
         packet: &[u8],
-        long: Option<LongPacketCids>,
     ) -> Result<()> {
-        let new_cid = long.and_then(|long| (!long.scid.is_empty()).then_some(long.scid));
-        {
-            let Some(conn) = self.connections.get_mut(&conn_id) else {
-                return Ok(());
-            };
-            let now = Instant::now();
-            if conn.expired(now, self.idle_timeout) {
-                self.metrics.dropped("expired", 1);
-                return Ok(());
-            }
-            if let Err(reason) = verify_client_datagram(packet, &conn.hellos) {
-                self.metrics.dropped(reason, 1);
-                debug!("dropping datagram from {peer} for connection id={conn_id}: {reason}");
-                return Ok(());
-            }
-            conn.client_addr = peer;
-            conn.last_seen = now;
-            send_or_queue(&conn.backend_socket, &mut conn.backend_writer, packet, None)?;
+        let Some(conn) = self.connections.get_mut(&conn_id) else {
+            return Ok(());
+        };
+        let now = Instant::now();
+        if conn.expired(now, self.idle_timeout) {
+            self.metrics.dropped("expired", 1);
+            return Ok(());
         }
-        if let Some(cid) = new_cid {
-            self.add_cid_route(conn_id, cid);
+        if let Err(reason) = verify_client_datagram(packet, &conn.hellos) {
+            self.metrics.dropped(reason, 1);
+            debug!("dropping datagram from {peer} for connection id={conn_id}: {reason}");
+            return Ok(());
         }
-        Ok(())
+        conn.client_addr = peer;
+        conn.last_seen = now;
+        send_or_queue(&conn.backend_socket, &mut conn.backend_writer, packet, None)
     }
 
     fn check_registration(
@@ -1672,35 +1664,31 @@ impl Router {
         pending: &PendingConnection,
         existing_id: Option<usize>,
         conn_id: usize,
-    ) -> Option<HashSet<Vec<u8>>> {
+    ) -> bool {
         // Reject the entire registration before creating a socket, forwarding
-        // buffered datagrams, or partially inserting any of its CIDs.
-        for cid in std::iter::once(&pending.initial_dcid).chain(pending.client_cids.iter()) {
-            if let Some(owner) = self.cid_routes.get(cid)
-                && *owner != conn_id
-            {
-                debug!(
-                    "rejecting QUIC CID registration for connection id={conn_id}: owned by id={owner}"
-                );
-                self.metrics
-                    .dropped("cid_collision", pending.datagrams.len());
-                return None;
-            }
+        // buffered datagrams, or inserting its CID.
+        let dcid = &pending.initial_dcid;
+        if let Some(owner) = self
+            .cid_routes
+            .get(dcid)
+            .or_else(|| self.initial_routes.get(dcid))
+            && *owner != conn_id
+        {
+            debug!(
+                "rejecting QUIC CID registration for connection id={conn_id}: owned by id={owner}"
+            );
+            self.metrics
+                .dropped("cid_collision", pending.datagrams.len());
+            return false;
         }
-        let requested_cids: HashSet<_> = std::iter::once(&pending.initial_dcid)
-            .chain(pending.client_cids.iter())
-            .filter(|cid| !cid.is_empty() && self.lb_backend(cid).is_none())
-            .cloned()
-            .collect();
         let retained = existing_id.map(|id| &self.connections[&id].cids);
-        let additional = requested_cids
-            .iter()
-            .filter(|cid| retained.is_none_or(|old| !old.contains(*cid)))
-            .count();
-        if retained.map_or(0, HashSet::len).saturating_add(additional) > self.limits.cids_per_path {
+        if retained.is_none_or(|cids| !cids.contains(dcid))
+            && retained.map_or(0, HashSet::len) >= self.limits.cids_per_path
+            && self.lb_backend(dcid).is_none()
+        {
             self.metrics.cid_limit.inc();
             self.metrics.dropped("cid_limit", pending.datagrams.len());
-            return None;
+            return false;
         }
         if let Some(id) = existing_id {
             let hellos = &self.connections[&id].hellos;
@@ -1710,21 +1698,21 @@ impl Router {
             {
                 self.metrics
                     .dropped("clienthello_limit", pending.datagrams.len());
-                return None;
+                return false;
             }
         }
         if existing_id.is_none() {
             if self.client_paths.get(pending.client_addr) >= self.limits.paths_per_client {
                 self.metrics
                     .dropped("client_path_limit", pending.datagrams.len());
-                return None;
+                return false;
             }
             if self.connections.len() >= self.limits.paths {
                 self.metrics.dropped("path_limit", pending.datagrams.len());
-                return None;
+                return false;
             }
         }
-        Some(requested_cids)
+        true
     }
 
     fn flush_existing_path(
@@ -1754,10 +1742,7 @@ impl Router {
         conn.last_seen = now;
         conn.hellos
             .insert(pending.initial_dcid.clone(), pending.hello);
-        self.add_cid_route(id, pending.initial_dcid);
-        for cid in pending.client_cids {
-            self.add_cid_route(id, cid);
-        }
+        self.add_initial_route(id, pending.initial_dcid);
         Ok(())
     }
 
@@ -1794,16 +1779,13 @@ impl Router {
             .or_else(|| {
                 // After a Retry the client repeats its ClientHello, using the
                 // CID that the backend gave it.
-                let id = *self.cid_routes.get(&pending.initial_dcid)?;
-                let conn = self.connections.get(&id)?;
-                (socket_addrs_equal(conn.client_addr, pending.client_addr)
-                    && socket_addrs_equal(conn.backend_addr, addr))
-                .then_some(id)
+                let id = self.long_header_route(pending.client_addr, &pending.initial_dcid)?;
+                socket_addrs_equal(self.connections[&id].backend_addr, addr).then_some(id)
             });
         let conn_id = existing_id.unwrap_or(self.next_connection_id);
-        let Some(requested_cids) = self.check_registration(&pending, existing_id, conn_id) else {
+        if !self.check_registration(&pending, existing_id, conn_id) {
             return Ok(());
-        };
+        }
         if let Some(id) = existing_id {
             return self.flush_existing_path(id, pending, route.timeout);
         }
@@ -1820,7 +1802,7 @@ impl Router {
             backend_events.clone(),
             self.packet_pool.clone(),
         );
-        let cids = requested_cids;
+        let initial_dcid = pending.initial_dcid.clone();
         self.connections.insert(
             conn_id,
             Connection {
@@ -1835,7 +1817,7 @@ impl Router {
                 backend_task,
                 client_addr: pending.client_addr,
                 initial_key_dcid: pending.initial_dcid,
-                cids: cids.clone(),
+                cids: HashSet::new(),
                 created: now,
                 last_seen: now,
                 deadline,
@@ -1845,9 +1827,7 @@ impl Router {
         self.client_paths.add(pending.client_addr);
         self.metrics.paths.inc();
         self.metrics.active_paths.inc();
-        for cid in cids {
-            self.cid_routes.insert(cid, conn_id);
-        }
+        self.add_initial_route(conn_id, initial_dcid);
         if lb_path {
             self.lb_paths.insert(path_key, conn_id);
         }
@@ -1870,15 +1850,28 @@ impl Router {
         Ok(())
     }
 
+    /// Register the DCID of a handshake that passed `check_registration`.
+    fn add_initial_route(&mut self, conn_id: usize, dcid: Vec<u8>) {
+        if dcid.is_empty() || self.lb_backend(&dcid).is_some() {
+            return;
+        }
+        if let Some(conn) = self.connections.get_mut(&conn_id)
+            && conn.cids.insert(dcid.clone())
+        {
+            self.initial_routes.insert(dcid, conn_id);
+        }
+    }
+
+    /// Register a CID that the backend chose.
     fn add_cid_route(&mut self, conn_id: usize, cid: Vec<u8>) {
         if cid.is_empty() || self.lb_backend(&cid).is_some() {
             return;
         }
         if let Some(conn) = self.connections.get_mut(&conn_id) {
-            if conn.cids.contains(&cid) {
+            if self.cid_routes.get(&cid) == Some(&conn_id) {
                 return;
             }
-            if conn.cids.len() >= self.limits.cids_per_path {
+            if !conn.cids.contains(&cid) && conn.cids.len() >= self.limits.cids_per_path {
                 self.metrics.cid_limit.inc();
                 return;
             }
@@ -1888,13 +1881,6 @@ impl Router {
             }
             conn.cids.insert(cid);
         }
-    }
-
-    fn match_short_header_route(&self, packet: &[u8]) -> Option<usize> {
-        if packet.first().is_none_or(|first| first & 0x80 != 0) {
-            return None;
-        }
-        self.cid_routes.match_prefix(&packet[1..])
     }
 
     fn cleanup(&mut self) {
@@ -1917,6 +1903,9 @@ impl Router {
                 for cid in conn.cids {
                     if self.cid_routes.get(&cid) == Some(&conn_id) {
                         self.cid_routes.remove(&cid);
+                    }
+                    if self.initial_routes.get(&cid) == Some(&conn_id) {
+                        self.initial_routes.remove(&cid);
                     }
                 }
                 let client = normalize_socket_addr(conn.client_addr);
@@ -2235,7 +2224,6 @@ mod tests {
         );
         router.handle_datagram(peer, &suffix, &tx).await?;
         assert_eq!(router.pending[&key].last_seen, last_seen);
-        assert_eq!(router.pending[&key].client_cids.len(), 1);
         assert_eq!(router.pending_bytes, first.len());
         assert_eq!(
             router.metrics.pending_bytes.get(),
@@ -2283,7 +2271,7 @@ mod tests {
             router.handle_datagram(peer, &packet, &tx).await?;
             if n < MAX_PENDING_DATAGRAMS {
                 assert_eq!(
-                    router.pending.values().next().unwrap().client_cids.len(),
+                    router.pending.values().next().unwrap().datagrams.len(),
                     n + 1
                 );
             }
@@ -2340,7 +2328,7 @@ mod tests {
         assert_backend_empty(&backend);
         assert_eq!(router.connections.len(), 1);
         assert_eq!(router.next_connection_id, 1);
-        assert!(router.cid_routes.get(b"another1").is_none());
+        assert!(!router.initial_routes.contains_key(b"another1".as_slice()));
         assert!(!router.client_routes.contains_key(&other));
         assert_eq!(
             router
@@ -2464,22 +2452,26 @@ mod tests {
             assert_eq!(receive_backend_packet(&backend).await?, packet);
             assert!(router.cid_routes.get(&n.to_be_bytes()).is_none());
         }
+        assert_eq!(router.connections[&0].cids.len(), 1);
+        assert_eq!(router.metrics.cid_limit.get(), 0);
         let mut sockets = ProxySockets::new("127.0.0.1:0".parse()?)?;
-        let reply = long_packet_with_cids(b"", b"server01");
-        router.handle_backend_datagram(
-            &mut sockets,
-            BackendDatagram {
-                conn_id: 0,
-                packet: router.packet_pool.copy_packet(&reply),
-            },
-        )?;
-        assert_eq!(receive_backend_packet(&client).await?, reply);
+        for scid in [b"server01", b"server02", b"server01"] {
+            let reply = long_packet_with_cids(b"", scid);
+            router.handle_backend_datagram(
+                &mut sockets,
+                BackendDatagram {
+                    conn_id: 0,
+                    packet: router.packet_pool.copy_packet(&reply),
+                },
+            )?;
+            assert_eq!(receive_backend_packet(&client).await?, reply);
+        }
         assert_eq!(router.connections[&0].cids.len(), 2);
-        assert_eq!(router.cid_routes.get(b"original"), Some(&0));
-        assert_eq!(router.cid_routes.get(b"client01"), Some(&0));
-        assert!(router.cid_routes.get(b"client02").is_none());
-        assert!(router.cid_routes.get(b"server01").is_none());
-        assert_eq!(router.metrics.cid_limit.get(), 130);
+        assert_eq!(router.initial_routes.get(b"original".as_slice()), Some(&0));
+        assert_eq!(router.cid_routes.get(b"server01"), Some(&0));
+        assert!(router.cid_routes.get(b"server02").is_none());
+        assert!(router.cid_routes.get(b"client01").is_none());
+        assert_eq!(router.metrics.cid_limit.get(), 1);
         router.connections[&0].backend_task.abort();
         Ok(())
     }
@@ -2507,23 +2499,21 @@ mod tests {
         let hello = crypto_frame(0, &minimal_clienthello_sni("good.example"));
         let first = protected_initial_packet(b"initial1", b"client01", &hello);
         router.handle_datagram(peer, &first, &tx).await?;
-        assert_backend_empty(&backend);
-        assert!(router.connections.is_empty());
-        assert_eq!(router.next_connection_id, 0);
-        router.limits.cids_per_path = 3;
-        router.handle_datagram(peer, &first, &tx).await?;
         assert_eq!(receive_backend_packet(&backend).await?, first);
         let second = protected_initial_packet(b"initial2", b"client01", &hello);
         router.handle_datagram(peer, &second, &tx).await?;
+        assert_backend_empty(&backend);
+        router.limits.cids_per_path = 2;
+        router.handle_datagram(peer, &second, &tx).await?;
         assert_eq!(receive_backend_packet(&backend).await?, second);
         assert_eq!(router.connections.len(), 1);
-        assert_eq!(router.connections[&0].cids.len(), 3);
+        assert_eq!(router.connections[&0].cids.len(), 2);
         let last_seen = router.connections[&0].last_seen;
         let third = protected_initial_packet(b"initial3", b"client02", &hello);
         router.handle_datagram(peer, &third, &tx).await?;
         assert_backend_empty(&backend);
         assert_eq!(router.connections[&0].last_seen, last_seen);
-        assert!(router.cid_routes.get(b"initial3").is_none());
+        assert!(!router.initial_routes.contains_key(b"initial3".as_slice()));
         assert!(router.cid_routes.get(b"client02").is_none());
         assert_eq!(router.metrics.cid_limit.get(), 2);
         let packet = routable_packet(&codec, 123, 1);
@@ -3118,7 +3108,9 @@ mod tests {
         for (id, last_seen) in seen.into_iter().enumerate() {
             assert_eq!(router.connections[&id].last_seen, last_seen);
         }
-        for (cid, backend) in [(b"initial1", &first), (b"initial2", &second)] {
+        router.add_cid_route(0, b"backend1".to_vec());
+        router.add_cid_route(1, b"backend2".to_vec());
+        for (cid, backend) in [(b"backend1", &first), (b"backend2", &second)] {
             let packet = [b"\x40".as_slice(), cid, b"payload"].concat();
             router.handle_datagram(peer, &packet, &tx).await?;
             assert_eq!(receive_backend_packet(backend).await?, packet);
@@ -3293,7 +3285,6 @@ mod tests {
         // Synthetic decrypted packet, since only the datagram size matters.
         let initial = || DecryptedInitial {
             dcid: b"initial1".to_vec(),
-            scid: vec![],
             payload: crypto_frame(0, &minimal_clienthello_sni("www.example")),
         };
         let datagram = [0; MIN_INITIAL_DATAGRAM_SIZE];
@@ -3409,6 +3400,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn clients_cannot_claim_cid_prefixes() -> Result<()> {
+        let victim = "127.0.0.1:40001".parse()?;
+        let (mut router, backend) = peer_fixture(victim).await?;
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let attacker = "127.0.0.2:40001".parse()?;
+        let hello = crypto_frame(0, &minimal_clienthello_sni("good.example"));
+        // Try to claim all one byte CIDs, in every way a client can.
+        for n in 0..=u8::MAX {
+            let peer = SocketAddr::new(Ipv6Addr::from(u128::from(n) << 64).into(), 1);
+            let initial = protected_initial_packet(&[n], &[n], &hello);
+            router.handle_datagram(peer, &initial, &tx).await?;
+            assert_eq!(receive_backend_packet(&backend).await?, initial);
+            let mut packet = long_packet_with_cids(&[n], &[n ^ 1]);
+            packet[0] = 0xe0;
+            router.handle_datagram(peer, &packet, &tx).await?;
+            assert_eq!(receive_backend_packet(&backend).await?, packet);
+        }
+        // A backend with short CIDs may also give some to the attacker.
+        let initial = protected_initial_packet(b"attacker", b"", &hello);
+        router.handle_datagram(attacker, &initial, &tx).await?;
+        assert_eq!(receive_backend_packet(&backend).await?, initial);
+        let id = router.peer_connection_id(attacker, Instant::now()).unwrap();
+        router.add_cid_route(id, b"r".to_vec());
+        router.add_cid_route(0, b"known".to_vec());
+        router.add_cid_route(id, b"known-longer".to_vec());
+
+        for cid in [b"rotated1".as_slice(), b"known-longer"] {
+            let packet = [b"\x40", cid, b"payload"].concat();
+            router.handle_datagram(victim, &packet, &tx).await?;
+            assert_eq!(receive_backend_packet(&backend).await?, packet);
+        }
+        // The victim's CID is found even when its address is ambiguous.
+        let initial = protected_initial_packet(b"another1", b"", &hello);
+        router.handle_datagram(victim, &initial, &tx).await?;
+        assert_eq!(receive_backend_packet(&backend).await?, initial);
+        let packet = b"\x40known-longer";
+        router.handle_datagram(victim, packet, &tx).await?;
+        assert_eq!(receive_backend_packet(&backend).await?, packet);
+        for conn in router.connections.values() {
+            conn.backend_task.abort();
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn cid_collisions_preserve_owner_during_registration_and_cleanup() -> Result<()> {
         for quic_lb_enabled in [false, true] {
             let client = UdpSocket::bind("127.0.0.1:0").await?;
@@ -3429,14 +3465,14 @@ mod tests {
                 router.set_config(Arc::new(config));
             }
             let (tx, _rx) = tokio::sync::mpsc::channel(8);
+            router.add_cid_route(0, b"original".to_vec());
             let hello = crypto_frame(0, &minimal_clienthello_sni("good.example"));
-            let clash = protected_initial_packet(b"attacker", b"original", &hello);
+            let clash = protected_initial_packet(b"original", b"", &hello);
             router.handle_datagram(other_peer, &clash, &tx).await?;
             assert_backend_empty(&backend);
             assert_eq!(router.connections.len(), 1);
             assert_eq!(router.next_connection_id, 1);
             assert_eq!(router.cid_routes.get(b"original"), Some(&0));
-            assert!(router.cid_routes.get(b"attacker").is_none());
             assert!(!router.client_routes.contains_key(&other_peer));
             assert_eq!(
                 router
@@ -3451,17 +3487,17 @@ mod tests {
             let initial = protected_initial_packet(b"another1", b"client02", &hello);
             router.handle_datagram(other_peer, &initial, &tx).await?;
             assert_eq!(receive_backend_packet(&backend).await?, initial);
-            assert_eq!(router.cid_routes.get(b"another1"), Some(&1));
+            assert_eq!(router.initial_routes.get(b"another1".as_slice()), Some(&1));
 
             if quic_lb_enabled {
                 // A new handshake reusing an existing QUIC-LB path must also
                 // reject collisions before forwarding or registering any CID.
                 let last_seen = router.connections[&1].last_seen;
-                let shared = protected_initial_packet(b"another2", b"original", &hello);
+                let shared = protected_initial_packet(b"original", b"client03", &hello);
                 router.handle_datagram(other_peer, &shared, &tx).await?;
                 assert_backend_empty(&backend);
                 assert_eq!(router.connections[&1].last_seen, last_seen);
-                assert!(router.cid_routes.get(b"another2").is_none());
+                assert!(!router.connections[&1].cids.contains(b"original".as_slice()));
             }
 
             // Later client and backend headers cannot claim an existing CID.
@@ -3488,7 +3524,7 @@ mod tests {
             router.connections.get_mut(&1).unwrap().deadline = Some(Instant::now());
             router.cleanup();
             assert_eq!(router.cid_routes.get(b"original"), Some(&0));
-            assert!(router.cid_routes.get(b"another1").is_none());
+            assert!(!router.initial_routes.contains_key(b"another1".as_slice()));
             let packet = [b"\x40".as_slice(), b"original", b"payload"].concat();
             router.handle_datagram(peer, &packet, &tx).await?;
             assert_eq!(receive_backend_packet(&backend).await?, packet);
@@ -3498,7 +3534,8 @@ mod tests {
             router.cleanup();
             router.handle_datagram(other_peer, &clash, &tx).await?;
             assert_eq!(receive_backend_packet(&backend).await?, clash);
-            assert_eq!(router.cid_routes.get(b"original"), Some(&2));
+            assert!(router.cid_routes.get(b"original").is_none());
+            assert_eq!(router.initial_routes.get(b"original".as_slice()), Some(&2));
             router.connections[&2].backend_task.abort();
         }
         Ok(())
@@ -3558,7 +3595,7 @@ mod tests {
             router.cleanup();
             assert!(router.connections.is_empty());
             assert!(router.client_routes.is_empty());
-            assert!(router.cid_routes.get(b"original").is_none());
+            assert!(router.initial_routes.is_empty());
             assert_eq!(router.metrics.active_paths.get(), 0);
         }
         Ok(())
@@ -3803,7 +3840,6 @@ default: <
 
         let decrypted = decrypt_initial_packet(&packet)?;
         assert_eq!(decrypted.dcid, dcid);
-        assert_eq!(decrypted.scid, scid);
         let frames = read_crypto_frames(&decrypted.payload)?;
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0].0, 0);
@@ -4239,8 +4275,8 @@ default: <
             assert_eq!(router.connections.len(), 1);
             assert!(router.connections[&0].deadline < old_deadline);
             let deadline = router.connections[&0].deadline;
-            assert_eq!(router.cid_routes.get(b"initial1"), Some(&0));
-            assert_eq!(router.cid_routes.get(b"initial2"), Some(&0));
+            assert_eq!(router.initial_routes.get(b"initial1".as_slice()), Some(&0));
+            assert_eq!(router.initial_routes.get(b"initial2".as_slice()), Some(&0));
             let mut config = make_config(&text).await?;
             config.quic_lb.push(old_config());
             config.quic_lb.push(LbConfig {

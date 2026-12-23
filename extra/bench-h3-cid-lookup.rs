@@ -32,7 +32,7 @@ fn main() {
             let mut packet = 0u64.to_be_bytes().to_vec();
             packet.extend_from_slice(&[0x5a; 32]);
             assert_eq!(indexed.get(&packet[..8]), Some(&0));
-            assert_eq!(scan(&old, &packet), indexed.match_prefix(&packet));
+            assert_eq!(scan(&old, &packet), indexed.match_prefix(&packet, |_| true));
             let iterations = 2_000;
             let started = Instant::now();
             for _ in 0..iterations {
@@ -42,7 +42,7 @@ fn main() {
             let lookup_iterations = 1_000_000;
             let started = Instant::now();
             for _ in 0..lookup_iterations {
-                black_box(black_box(&indexed).match_prefix(black_box(&packet)));
+                black_box(black_box(&indexed).match_prefix(black_box(&packet), |_| true));
             }
             let lookup = started.elapsed().as_nanos() / lookup_iterations;
             println!("{count},{},{scan},{lookup}", lengths.len());
