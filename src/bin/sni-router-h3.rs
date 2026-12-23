@@ -69,6 +69,9 @@ const QUIC_V1_INITIAL_SALT: &[u8] = &[
     0xcc, 0xbb, 0x7f, 0x0a,
 ];
 
+/// Servers must discard Initials in smaller datagrams (RFC 9000 section 14.1).
+const MIN_INITIAL_DATAGRAM_SIZE: usize = 1200;
+
 const MAX_PENDING_DATAGRAMS: usize = 32;
 const MAX_PENDING_BYTES: usize = 128 * 1024;
 
@@ -1558,6 +1561,11 @@ impl Router {
         decrypted: DecryptedInitial,
         backend_events: &tokio::sync::mpsc::Sender<BackendDatagram>,
     ) -> Result<()> {
+        if packet.len() < MIN_INITIAL_DATAGRAM_SIZE {
+            self.metrics.dropped("undersized_initial", 1);
+            debug!("dropping undersized Initial datagram from {peer}");
+            return Ok(());
+        }
         let crypto_frames = match read_crypto_frames(&decrypted.payload) {
             Ok(frames) => frames,
             Err(e) => {
@@ -2903,6 +2911,10 @@ mod tests {
         let packet_number = u64::from(packet_number);
 
         let mut ciphertext = payload.to_vec();
+        // Pad with PADDING frames. Headers only make the datagram larger.
+        if ciphertext.len() < MIN_INITIAL_DATAGRAM_SIZE {
+            ciphertext.resize(MIN_INITIAL_DATAGRAM_SIZE, 0);
+        }
         let mut header = Vec::new();
         header.push(0xc3);
         header.extend_from_slice(&QUIC_VERSION_1.to_be_bytes());
@@ -3269,6 +3281,33 @@ mod tests {
             assert_eq!(drops, count, "{reason}");
         }
         assert_eq!(router.connections.len(), 1);
+        router.connections[&0].backend_task.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn undersized_initials_do_not_allocate_state() -> Result<()> {
+        let (mut router, backend) = acl_fixture(None).await?;
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let peer = "127.0.0.1:40001".parse()?;
+        // Synthetic decrypted packet, since only the datagram size matters.
+        let initial = || DecryptedInitial {
+            dcid: b"initial1".to_vec(),
+            scid: vec![],
+            payload: crypto_frame(0, &minimal_clienthello_sni("www.example")),
+        };
+        let datagram = [0; MIN_INITIAL_DATAGRAM_SIZE];
+        router
+            .handle_initial(peer, &datagram[1..], initial(), &tx)
+            .await?;
+        assert_backend_empty(&backend);
+        assert!(router.connections.is_empty() && router.pending.is_empty());
+        let drops = &router.metrics.drops;
+        assert_eq!(drops.with_label_values(&["undersized_initial"]).get(), 1);
+        router
+            .handle_initial(peer, &datagram, initial(), &tx)
+            .await?;
+        assert_eq!(receive_backend_packet(&backend).await?, datagram);
         router.connections[&0].backend_task.abort();
         Ok(())
     }

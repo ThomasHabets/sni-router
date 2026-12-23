@@ -287,6 +287,8 @@ socket that received them.
 
 Fresh Initial packets still undergo ClientHello reassembly, SNI routing, and
 ACL evaluation, even when the client address and port already have a route.
+Those in datagrams smaller than 1200 bytes are dropped, as QUIC servers must
+discard them.
 
 The same checks apply to an Initial that could start a new connection using a
 CID that's already routed. The router remembers each accepted ClientHello for the
