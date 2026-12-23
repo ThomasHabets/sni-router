@@ -593,6 +593,10 @@ async fn read_tls_clienthello(
     initial_bytes: Vec<u8>,
 ) -> Result<(Vec<u8>, Result<Vec<u8>>)> {
     const REC_HDR_LEN: usize = 5;
+    // Bound both payload storage and the work spent on tiny fragments.
+    const MAX_HELLO_BYTES: usize = 64 * 1024;
+    const MAX_RECORDS: usize = 256;
+    let mut records = 0;
     let mut hello = Vec::with_capacity(BUF_CAPACITY);
     let mut bytes = initial_bytes;
     if bytes.capacity() < BUF_CAPACITY {
@@ -605,6 +609,10 @@ async fn read_tls_clienthello(
     let mut needed: Option<usize> = None;
 
     while needed.is_none_or(|n| hello.len() < n) {
+        if records >= MAX_RECORDS {
+            bail!("ClientHello spans more than {MAX_RECORDS} TLS records");
+        }
+        records += 1;
         ensure_bytes_available(stream, &mut bytes, pos + REC_HDR_LEN)
             .await
             .context("reading TLS record header bytes")?;
@@ -629,6 +637,9 @@ async fn read_tls_clienthello(
             return Ok((bytes, Err(anyhow!("zero-length TLS record"))));
         }
 
+        if hello.len() + rec_len > MAX_HELLO_BYTES {
+            bail!("ClientHello record payloads exceed {MAX_HELLO_BYTES} bytes");
+        }
         ensure_bytes_available(stream, &mut bytes, pos + rec_len)
             .await
             .context("reading TLS record payload bytes")?;
@@ -654,6 +665,9 @@ async fn read_tls_clienthello(
             }
             let body_len =
                 ((hello[1] as usize) << 16) | ((hello[2] as usize) << 8) | (hello[3] as usize);
+            if 4 + body_len > MAX_HELLO_BYTES {
+                bail!("declared ClientHello exceeds {MAX_HELLO_BYTES} bytes");
+            }
             needed = Some(4 + body_len);
         }
     }
