@@ -463,19 +463,7 @@ fn load_config(filename: &str, allow_keylogging: bool) -> Result<Config> {
         } else {
             None
         },
-        prometheus_url: protocfg
-            .prometheus
-            .as_ref()
-            .and_then(|p| (!p.url.is_empty()).then_some(p.url.clone())),
-        prometheus_job: if protocfg
-            .prometheus
-            .as_ref()
-            .is_none_or(|p| p.job.is_empty())
-        {
-            "sni-router".into()
-        } else {
-            protocfg.prometheus.as_ref().unwrap().job.clone()
-        },
+        prometheus: metrics_push::load(protocfg.prometheus, "sni-router")?,
         handshake_timeout: if protocfg.handshake_timeout_ms > 0 {
             Some(tokio::time::Duration::from_millis(
                 protocfg.handshake_timeout_ms,
@@ -961,8 +949,7 @@ struct Rule {
 struct Config {
     max_lifetime: Option<tokio::time::Duration>,
     handshake_timeout: Option<tokio::time::Duration>,
-    prometheus_url: Option<String>,
-    prometheus_job: String,
+    prometheus: Option<metrics_push::Config>,
     rules: Vec<Rule>,
     default: Rule,
 }
@@ -1719,6 +1706,7 @@ async fn mainloop(
     mut loader: config_loader::Loader<Config>,
     listener: IngressListener,
 ) -> Result<()> {
+    let metrics = metrics_push::start(REGISTRY.clone(), config.prometheus.clone())?;
     let mut id = 0;
     let mut accept_backoff = AcceptBackoff::default();
     let mut hups = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
@@ -1732,6 +1720,7 @@ async fn mainloop(
             }
             loaded = loader.next() => {
                 config = Arc::new(loaded?);
+                metrics.send_replace(config.prometheus.clone());
                 continue;
             }
         };
@@ -1897,9 +1886,6 @@ async fn run(opt: Opt, listener: BoundListener) -> Result<()> {
     .await?;
 
     let config = Arc::new(config);
-    if let Some(url) = config.prometheus_url.as_ref() {
-        metrics_push::start(REGISTRY.clone(), config.prometheus_job.clone(), url.clone())?;
-    }
     mainloop(config, loader, listener).await
 }
 

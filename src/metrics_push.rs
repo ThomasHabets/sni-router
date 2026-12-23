@@ -15,7 +15,54 @@ static HOSTNAME: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
         })
 });
 
-fn make_pusher(url: &str) -> Result<Pusher> {
+#[derive(Clone, Debug)]
+pub(crate) struct Config {
+    pub(crate) url: String,
+    job: String,
+    identity: Option<reqwest::Identity>,
+}
+
+pub(crate) fn load(
+    settings: Option<crate::protos::PrometheusConfig>,
+    default_job: &str,
+) -> Result<Option<Config>> {
+    let Some(settings) = settings else {
+        return Ok(None);
+    };
+    let identity = match (settings.cert_file.is_empty(), settings.key_file.is_empty()) {
+        (true, true) => None,
+        (false, false) => {
+            anyhow::ensure!(
+                reqwest::Url::parse(&settings.url).is_ok_and(|url| url.scheme() == "https"),
+                "Prometheus client authentication requires an HTTPS URL"
+            );
+            let mut pem = std::fs::read(&settings.cert_file).with_context(|| {
+                format!("reading Prometheus certificate {}", settings.cert_file)
+            })?;
+            pem.push(b'\n');
+            pem.extend(
+                std::fs::read(&settings.key_file)
+                    .with_context(|| format!("reading Prometheus key {}", settings.key_file))?,
+            );
+            Some(reqwest::Identity::from_pem(&pem).context("loading Prometheus client identity")?)
+        }
+        _ => anyhow::bail!("set both prometheus.cert_file and prometheus.key_file, or neither"),
+    };
+    if settings.url.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(Config {
+        url: settings.url,
+        job: if settings.job.is_empty() {
+            default_job.to_owned()
+        } else {
+            settings.job
+        },
+        identity,
+    }))
+}
+
+fn make_pusher(url: &str, identity: Option<&reqwest::Identity>) -> Result<Pusher> {
     // Pushgateway accepts bare host:port addresses. The pusher joins relative
     // paths, so preserve the last component of a reverse proxy prefix.
     let base = if url.contains("://") {
@@ -29,7 +76,13 @@ fn make_pusher(url: &str) -> Result<Pusher> {
             .map_err(|()| anyhow::anyhow!("invalid Pushgateway URL"))?
             .push("");
     }
-    let client = reqwest::blocking::Client::builder()
+    let mut builder = reqwest::blocking::Client::builder();
+    if let Some(identity) = identity {
+        builder = builder
+            .identity(identity.clone())
+            .redirect(reqwest::redirect::Policy::none());
+    }
+    let client = builder
         .timeout(std::time::Duration::from_secs(10))
         .build()?;
     Ok(Pusher::from(client, &base)?)
@@ -45,29 +98,52 @@ fn push(registry: &prometheus::Registry, job: &str, pusher: &Pusher) -> Result<(
     Ok(())
 }
 
-pub(crate) fn start(registry: prometheus::Registry, job: String, url: String) -> Result<()> {
+pub(crate) fn start(
+    registry: prometheus::Registry,
+    initial: Option<Config>,
+) -> Result<tokio::sync::watch::Sender<Option<Config>>> {
+    let (updates, mut settings) = tokio::sync::watch::channel(initial);
+    let runtime = tokio::runtime::Handle::current();
     std::thread::Builder::new()
         .name("prometheus-pusher".to_owned())
         .spawn(move || {
             let interval = std::time::Duration::from_mins(1);
-            let pusher = loop {
-                match make_pusher(&url) {
-                    Ok(pusher) => break pusher,
-                    Err(err) => {
-                        eprintln!("failed to initialize prometheus pusher: {err}");
-                        std::thread::sleep(interval);
+            loop {
+                // Release the watch lock before any blocking HTTP work.
+                let current = settings.borrow_and_update().clone();
+                let Some(config) = current else {
+                    if runtime.block_on(settings.changed()).is_err() {
+                        return;
+                    }
+                    continue;
+                };
+                let mut pusher = None;
+                loop {
+                    if pusher.is_none() {
+                        match make_pusher(&config.url, config.identity.as_ref()) {
+                            Ok(client) => pusher = Some(client),
+                            Err(err) => {
+                                tracing::error!("failed to initialize prometheus pusher: {err}");
+                            }
+                        }
+                    }
+                    if let Some(client) = &pusher
+                        && let Err(err) = push(&registry, &config.job, client)
+                    {
+                        tracing::error!("failed to push prometheus metrics: {err}");
+                    }
+                    match runtime.block_on(async {
+                        tokio::time::timeout(interval, settings.changed()).await
+                    }) {
+                        Ok(Ok(())) => break,
+                        Ok(Err(_)) => return,
+                        Err(_) => {}
                     }
                 }
-            };
-            loop {
-                if let Err(err) = push(&registry, &job, &pusher) {
-                    eprintln!("failed to push prometheus metrics: {err}");
-                }
-                std::thread::sleep(interval);
             }
         })
         .context("spawn prometheus pusher thread")?;
-    Ok(())
+    Ok(updates)
 }
 
 #[cfg(test)]
@@ -137,7 +213,7 @@ mod tests {
             } else {
                 (url, "")
             };
-            let result = push(&registry, "h3-test", &make_pusher(&url)?);
+            let result = push(&registry, "h3-test", &make_pusher(&url, None)?);
             let (header, body) = server.join().unwrap();
             assert!(header.starts_with(&format!("PUT {prefix}/metrics/job/h3-test/instance/")));
             assert_eq!(body, expected);

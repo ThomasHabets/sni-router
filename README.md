@@ -130,6 +130,23 @@ The TCP `sni-router` collects Prometheus metrics and can push them to a gateway
 with the `prometheus.url` config field. `prometheus.job` is optional and
 defaults to `sni-router`.
 
+Both binaries support mutual TLS with an HTTPS Pushgateway. Supply the PEM
+certificate chain (leaf first) and unencrypted PEM private key together.
+
+```textproto
+prometheus: <
+        url: "https://pushgateway.example.com"
+        cert_file: "/etc/sni-router/metrics.crt"
+        key_file: "/etc/sni-router/metrics.key"
+>
+```
+
+Use the final HTTPS URL because redirects are disabled with a client
+certificate. Send SIGHUP to reload the URL, job and client credentials, including
+rotated files at the same paths. Each successful reload triggers an immediate
+push if enabled. Remove the `prometheus` block and reload to stop future pushes.
+An in-flight push can finish before the change takes effect.
+
 The `sni` counter records the client-provided hostname only after a routing rule
 matches and its ACL accepts; unmatched and missing names use the fixed labels
 `<unknown>` and `<missing>`.
@@ -395,7 +412,7 @@ forwarded. `quic_pending_initial_bytes` reports current datagram buffering.
 ### Prometheus metrics
 
 Like the TCP binary, `sni-router-h3` can push metrics to a Prometheus
-  Pushgateway. Export is disabled unless `prometheus.url` is set in the shared config:
+Pushgateway. Export is disabled unless `prometheus.url` is set in the shared config:
 
 ```sh
 sni-router-h3 --listen '[::]:443' --config h3.conf

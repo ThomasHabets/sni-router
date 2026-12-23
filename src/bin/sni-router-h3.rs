@@ -190,8 +190,7 @@ struct LbConfig {
 
 #[derive(Debug)]
 struct Config {
-    prometheus_url: Option<String>,
-    prometheus_job: String,
+    prometheus: Option<metrics_push::Config>,
     quic_lb: Vec<LbConfig>,
     max_lifetime: Option<Duration>,
     handshake_timeout: Option<Duration>,
@@ -345,19 +344,7 @@ async fn load_config(filename: &str) -> Result<Config> {
         quic_lb.push(LbConfig { codec, servers });
     }
     let mut config = Config {
-        prometheus_url: protocfg
-            .prometheus
-            .as_ref()
-            .and_then(|p| (!p.url.is_empty()).then_some(p.url.clone())),
-        prometheus_job: if protocfg
-            .prometheus
-            .as_ref()
-            .is_none_or(|p| p.job.is_empty())
-        {
-            "sni-router-h3".into()
-        } else {
-            protocfg.prometheus.as_ref().unwrap().job.clone()
-        },
+        prometheus: metrics_push::load(protocfg.prometheus, "sni-router-h3")?,
         quic_lb,
         max_lifetime: (protocfg.max_lifetime_ms > 0)
             .then(|| Duration::from_millis(protocfg.max_lifetime_ms)),
@@ -2004,6 +1991,10 @@ async fn mainloop(
     mut router: Router,
     mut loader: config_loader::Loader<Config>,
 ) -> Result<()> {
+    let metrics = metrics_push::start(
+        router.metrics.registry.clone(),
+        router.config.prometheus.clone(),
+    )?;
     let mut client_buf = vec![0u8; MAX_DATAGRAM_SIZE];
     let (backend_tx, mut backend_rx) = tokio::sync::mpsc::channel::<BackendDatagram>(1024);
     let mut hups = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
@@ -2038,7 +2029,10 @@ async fn mainloop(
                 }
             }
             _ = hups.recv() => loader.request()?,
-            loaded = loader.next() => router.set_config(Arc::new(loaded?)),
+            loaded = loader.next() => {
+                router.set_config(Arc::new(loaded?));
+                metrics.send_replace(router.config.prometheus.clone());
+            }
             _ = cleanup.tick() => {
                 router.cleanup();
             }
@@ -2115,13 +2109,6 @@ async fn run(opt: Opt, client: std::net::UdpSocket) -> Result<()> {
             .await?;
     let mut router = Router::new(Arc::new(config), Duration::from_millis(opt.idle_timeout_ms));
     router.limits = opt.limits;
-    if let Some(url) = router.config.prometheus_url.as_ref() {
-        metrics_push::start(
-            router.metrics.registry.clone(),
-            router.config.prometheus_job.clone(),
-            url.clone(),
-        )?;
-    }
     mainloop(sockets, router, loader).await
 }
 
@@ -2717,7 +2704,7 @@ mod tests {
         )
         .await?;
         assert_eq!(
-            config.prometheus_url.as_deref(),
+            config.prometheus.as_ref().map(|p| p.url.as_str()),
             Some("http://localhost:9091")
         );
         Ok(())
