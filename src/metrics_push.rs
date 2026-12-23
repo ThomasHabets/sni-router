@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 
 use anyhow::{Context, Result};
+use prometheus_push::prometheus_crate::PrometheusMetricsPusherBlocking as Pusher;
 
 static HOSTNAME: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     std::env::var("HOSTNAME")
@@ -14,14 +15,32 @@ static HOSTNAME: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
         })
 });
 
-pub(crate) fn push(registry: &prometheus::Registry, job: &str, url: &str) -> Result<()> {
+fn make_pusher(url: &str) -> Result<Pusher> {
+    // Pushgateway accepts bare host:port addresses. The pusher joins relative
+    // paths, so preserve the last component of a reverse proxy prefix.
+    let base = if url.contains("://") {
+        url.to_owned()
+    } else {
+        format!("http://{url}")
+    };
+    let mut base = reqwest::Url::parse(&base)?;
+    if !base.path().ends_with('/') {
+        base.path_segments_mut()
+            .map_err(|()| anyhow::anyhow!("invalid Pushgateway URL"))?
+            .push("");
+    }
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()?;
+    Ok(Pusher::from(client, &base)?)
+}
+
+fn push(registry: &prometheus::Registry, job: &str, pusher: &Pusher) -> Result<()> {
     tracing::info!("Pushing metrics");
-    prometheus::push_metrics(
+    pusher.push_all(
         job,
-        HashMap::from([("instance".to_owned(), (*HOSTNAME).clone())]),
-        url,
+        &HashMap::from([("instance", HOSTNAME.as_str())]),
         registry.gather(),
-        None,
     )?;
     Ok(())
 }
@@ -30,11 +49,21 @@ pub(crate) fn start(registry: prometheus::Registry, job: String, url: String) ->
     std::thread::Builder::new()
         .name("prometheus-pusher".to_owned())
         .spawn(move || {
+            let interval = std::time::Duration::from_mins(1);
+            let pusher = loop {
+                match make_pusher(&url) {
+                    Ok(pusher) => break pusher,
+                    Err(err) => {
+                        eprintln!("failed to initialize prometheus pusher: {err}");
+                        std::thread::sleep(interval);
+                    }
+                }
+            };
             loop {
-                if let Err(err) = push(&registry, &job, &url) {
+                if let Err(err) = push(&registry, &job, &pusher) {
                     eprintln!("failed to push prometheus metrics: {err}");
                 }
-                std::thread::sleep(std::time::Duration::from_mins(1));
+                std::thread::sleep(interval);
             }
         })
         .context("spawn prometheus pusher thread")?;
@@ -59,10 +88,11 @@ mod tests {
         let mut expected = Vec::new();
         prometheus::ProtobufEncoder::new().encode(&registry.gather(), &mut expected)?;
 
-        for status in ["200 OK", "503 Service Unavailable"] {
+        for status in ["200 OK", "202 Accepted", "503 Service Unavailable"] {
             let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
             listener.set_nonblocking(true)?;
-            let url = format!("http://{}", listener.local_addr()?);
+            let listener_addr = listener.local_addr()?;
+            let url = format!("http://{listener_addr}");
             let server = std::thread::spawn(move || {
                 let deadline = std::time::Instant::now() + Duration::from_secs(5);
                 let mut socket = loop {
@@ -102,11 +132,16 @@ mod tests {
                 .unwrap();
                 (header, body)
             });
-            let result = push(&registry, "h3-test", &url);
+            let (url, prefix) = if status == "202 Accepted" {
+                (format!("{listener_addr}/gateway"), "/gateway")
+            } else {
+                (url, "")
+            };
+            let result = push(&registry, "h3-test", &make_pusher(&url)?);
             let (header, body) = server.join().unwrap();
-            assert!(header.starts_with("PUT /metrics/job/h3-test/instance/"));
+            assert!(header.starts_with(&format!("PUT {prefix}/metrics/job/h3-test/instance/")));
             assert_eq!(body, expected);
-            assert_eq!(result.is_ok(), status == "200 OK");
+            assert_eq!(result.is_ok(), status != "503 Service Unavailable");
         }
         Ok(())
     }

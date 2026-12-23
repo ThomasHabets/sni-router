@@ -25,7 +25,9 @@ ktls = "6.0.2"
 landlock = "0.4.4"
 libc = "0.2.186"
 nix = { version = "0.31.3", features = ["fs", "socket", "uio", "user"] }
-prometheus = { version = "0.14.0", features = ["process", "push"] }
+prometheus = { version = "0.14.0", features = ["process"] }
+prometheus_push = { version = "0.4.7", default-features = false, features = ["prometheus_crate", "with_reqwest_blocking"] }
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls"] }
 prost = "0.14.3"
 prost-reflect = { version = "0.16.3", features = ["text-format"] }
 regex = "1.12.3"
