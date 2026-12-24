@@ -49,7 +49,7 @@ rules: <
                 #
                 # sni-router doesn't have the TLS key, the backend does.
                 proxy: <
-                        addr: "localhost:8080"
+                        addr: "localhost:8043"
                         proxy_header: true
                 >
         >
