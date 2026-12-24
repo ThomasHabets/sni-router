@@ -190,7 +190,7 @@ Set the top-level `handshake_timeout_ms` to limit connection setup, including
 ClientHello routing, backend connection and backend TLS, frontend TLS completion
 and kTLS setup, and Unix socket FD handoff. For example:
 
-```protobuf
+```textproto
 handshake_timeout_ms: 5000
 ```
 
@@ -223,7 +223,7 @@ docs](https://kernel.org/doc/html/latest/networking/tls.html).
 certificate, configure a PEM certificate chain (leaf first) and its matching
 PEM private key:
 
-```text
+```textproto
 backend: <
         proxy: <
                 addr: "backend.example.com:443"
@@ -263,7 +263,7 @@ The two main benefits are:
 
 SNI Router can also listen on the same Unix datagram handoff protocol:
 
-```
+```sh
 sni-router --listen-unix-datagram pass.sock --config backend.conf
 ```
 
@@ -345,7 +345,7 @@ are supported. For `sni-router-h3`, `proxy.addr` is interpreted as a UDP backend
 address and TCP-only options such as `proxy_header`, `pass`, `frontend_tls`, and
 `sorry` are rejected.
 
-```
+```sh
 sni-router-h3 --listen [::]:443 --config h3.conf
 ```
 
@@ -407,7 +407,7 @@ QUIC-LB decoders and their backend mappings. With no `quic_lb` entries, routing
 behavior remains unchanged, including the restriction to the original client
 address.
 
-```text
+```textproto
 quic_lb: <
         config_id: 0
         key_file: "/etc/sni-router/quic-lb.key"
