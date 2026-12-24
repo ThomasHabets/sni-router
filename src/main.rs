@@ -118,9 +118,9 @@ static FRONTEND_OUTCOMES: LazyLock<prometheus::IntCounterVec> = LazyLock::new(||
     let metric = prometheus::IntCounterVec::new(
         prometheus::Opts::new(
             "frontend_handshake_outcomes_total",
-            "Frontend TLS handshake attempts by outcome",
+            "Frontend TLS handshake attempts by rule and outcome",
         ),
-        &["error"],
+        &["regex", "error"],
     )
     .unwrap();
     REGISTRY.register(Box::new(metric.clone())).unwrap();
@@ -1185,12 +1185,15 @@ fn handshake_error(err: &anyhow::Error) -> String {
 }
 
 // Outer handshake and lifetime deadlines can drop the future at any await.
-struct HandshakeOutcome(std::borrow::Cow<'static, str>);
+struct HandshakeOutcome<'a> {
+    pattern: &'a str,
+    error: std::borrow::Cow<'static, str>,
+}
 
-impl Drop for HandshakeOutcome {
+impl Drop for HandshakeOutcome<'_> {
     fn drop(&mut self) {
         FRONTEND_OUTCOMES
-            .with_label_values(&[self.0.as_ref()])
+            .with_label_values(&[self.pattern, self.error.as_ref()])
             .inc();
     }
 }
@@ -1251,10 +1254,14 @@ async fn tls_handshake(
     mut stream: tokio::net::TcpStream,
     bytes: Vec<u8>,
     cfg: Arc<rustls::ServerConfig>,
+    pattern: &str,
 ) -> Result<(tokio::net::TcpStream, Vec<u8>)> {
-    let mut outcome = HandshakeOutcome("Cancelled".into());
+    let mut outcome = HandshakeOutcome {
+        pattern,
+        error: "Cancelled".into(),
+    };
     let result = frontend_handshake(&mut stream, bytes, cfg).await;
-    outcome.0 = match &result {
+    outcome.error = match &result {
         Ok(_) => "OK".into(),
         Err(err) => handshake_error(err).into(),
     };
@@ -1389,6 +1396,7 @@ async fn connect_for_proxy(
 async fn handle_connected_backend(
     id: usize,
     backend: ConnectedBackend,
+    pattern: &str,
     handshake_deadline: Option<tokio::time::Instant>,
 ) -> Result<()> {
     match backend {
@@ -1408,7 +1416,7 @@ async fn handle_connected_backend(
                 bytes,
                 conn,
                 proxy_header,
-                frontend_tls,
+                frontend_tls.map(|tls| (tls, pattern)),
                 handshake_deadline,
             )
             .await
@@ -1426,12 +1434,11 @@ async fn handle_connected_proxy(
     bytes: Vec<u8>,
     mut conn: tokio::net::TcpStream,
     proxy_header: bool,
-    tls: Option<Arc<rustls::ServerConfig>>,
+    tls: Option<(Arc<rustls::ServerConfig>, &str)>,
     handshake_deadline: Option<tokio::time::Instant>,
 ) -> Result<()> {
-    let (mut stream, bytes) = if let Some(tls) = tls {
-        // TODO: increment handshake fail counter.
-        let handshake = tls_handshake(stream, bytes, tls);
+    let (mut stream, bytes) = if let Some((tls, pattern)) = tls {
+        let handshake = tls_handshake(stream, bytes, tls, pattern);
         match handshake_deadline {
             Some(deadline) => tokio::time::timeout_at(deadline, handshake)
                 .await
@@ -1502,6 +1509,7 @@ fn connect_or_handoff_backend<'a>(
     stream: tokio::net::TcpStream,
     bytes: Vec<u8>,
     backend: &'a Backend,
+    pattern: &'a str,
 ) -> Pin<Box<dyn std::future::Future<Output = Result<ConnectedBackend>> + Send + 'a>> {
     Box::pin(async move {
         match backend {
@@ -1528,7 +1536,7 @@ fn connect_or_handoff_backend<'a>(
                 {
                     info!("Primary backend ({}) connect failure: {e}", path.display());
                     if let Some(s) = sorry {
-                        return connect_or_handoff_backend(id, stream, bytes, s).await;
+                        return connect_or_handoff_backend(id, stream, bytes, s, pattern).await;
                     }
                     return Err(e);
                 }
@@ -1549,8 +1557,7 @@ fn connect_or_handoff_backend<'a>(
                     );
                 }
                 let (stream, bytes) = if let Some(tls) = frontend_tls {
-                    // TODO: increment handshake fail counter.
-                    tls_handshake(stream, bytes, tls.clone()).await?
+                    tls_handshake(stream, bytes, tls.clone(), pattern).await?
                 } else {
                     (stream, bytes)
                 };
@@ -1570,7 +1577,9 @@ fn connect_or_handoff_backend<'a>(
                         info!("Primary backend ({addr}) connect failure: {e}");
                         return match sorry {
                             None => Err(e),
-                            Some(s) => connect_or_handoff_backend(id, stream, bytes, s).await,
+                            Some(s) => {
+                                connect_or_handoff_backend(id, stream, bytes, s, pattern).await
+                            }
                         };
                     }
                 };
@@ -1621,7 +1630,7 @@ async fn connect_rule(
     let deadline = rule
         .timeout
         .map(|timeout| tokio::time::Instant::now() + timeout);
-    let fut = connect_or_handoff_backend(id, stream, bytes, &rule.backend);
+    let fut = connect_or_handoff_backend(id, stream, bytes, &rule.backend, &rule.pattern);
     let backend = if let Some(deadline) = deadline {
         tokio::time::timeout_at(deadline, fut)
             .await
@@ -1738,7 +1747,7 @@ async fn handle_conn(
         fut.await?
     };
 
-    let fut = handle_connected_backend(id, routed.backend, handshake_deadline);
+    let fut = handle_connected_backend(id, routed.backend, &routed.pattern, handshake_deadline);
     if let Some(deadline) = routed.deadline {
         let to = tokio::time::sleep_until(deadline);
         tokio::select! {
@@ -2368,7 +2377,8 @@ mod tests {
             let sender = UnixDatagram::unbound()?;
             sender.connect(&path)?;
             let task = tokio::spawn(async move {
-                let (stream, plaintext) = tls_handshake(server, hello, server_config).await?;
+                let (stream, plaintext) =
+                    tls_handshake(server, hello, server_config, "<default>").await?;
                 assert!(
                     plaintext.is_empty(),
                     "application data must stay on the socket"
@@ -2534,7 +2544,7 @@ mod tests {
             // ClientHello is already buffered and must reach certificate lookup.
             let result = tokio::time::timeout(
                 MAX_TEST_CONNECTION_TIME,
-                tls_handshake(server, initial, Arc::new(server_config)),
+                tls_handshake(server, initial, Arc::new(server_config), "<default>"),
             )
             .await
             .context("frontend TLS stalled despite a complete pre-read ClientHello")?;

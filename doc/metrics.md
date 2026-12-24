@@ -48,8 +48,11 @@ matches and its ACL accepts. Unmatched and missing names use the fixed labels
 `<unknown>` and `<missing>`.
 
 `frontend_handshake_outcomes_total{error="OK"}` counts successful TCP frontend
-TLS handshakes before kTLS setup. Sum across `error` to count all finished
-attempts, including failures and cancellations. Rustls errors retain their
+TLS handshakes before kTLS setup. Each outcome has the same `regex` label
+as `blocked_total`, including `<default>` for the fallback rule. The label
+excludes the anchors added by the router. Use
+`sum by (regex) (frontend_handshake_outcomes_total)` to count all finished
+attempts per rule, including failures and cancellations. Rustls errors retain their
 type and subtype, such as `InvalidCertificate(UnknownIssuer)`, without
 certificate names, timestamps, or arbitrary error messages. I/O failures use
 the error kind. `Cancelled` includes handshake and lifetime timeouts.
