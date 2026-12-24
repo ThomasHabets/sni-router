@@ -164,6 +164,7 @@ struct Opt {
 enum Backend {
     Null,
     Udp { addr: SocketAddr },
+    Host(Arc<str>),
 }
 
 #[derive(Debug, Clone)]
@@ -248,7 +249,7 @@ async fn resolve_one_addr(addr: &str) -> Result<SocketAddr> {
         .ok_or_else(|| anyhow!("backend address {addr:?} resolved to no socket addresses"))
 }
 
-async fn load_backend(pb: &protos::Backend) -> Result<Backend> {
+fn load_backend(pb: &protos::Backend) -> Result<Backend> {
     if pb.frontend_tls.is_some() {
         return Err(anyhow!(
             "frontend_tls is TCP-only and is not supported by sni-router-h3"
@@ -271,9 +272,17 @@ async fn load_backend(pb: &protos::Backend) -> Result<Backend> {
                     "proxy_header is TCP-only and is not supported by sni-router-h3"
                 ));
             }
-            Ok(Backend::Udp {
-                addr: resolve_one_addr(&proxy.addr).await?,
-            })
+            if let Ok(addr) = proxy.addr.parse() {
+                return Ok(Backend::Udp { addr });
+            }
+            let (host, port) = proxy
+                .addr
+                .rsplit_once(':')
+                .context("missing backend port")?;
+            if host.is_empty() || host.contains(':') || port.parse::<u16>().is_err() {
+                bail!("invalid backend address {:?}", proxy.addr);
+            }
+            Ok(Backend::Host(proxy.addr.as_str().into()))
         }
         protos::backend::BackendType::Pass(_) => Err(anyhow!(
             "pass backends are TCP-only and are not supported by sni-router-h3"
@@ -281,7 +290,7 @@ async fn load_backend(pb: &protos::Backend) -> Result<Backend> {
     }
 }
 
-async fn load_rule(rule: &protos::Rule, is_default: bool) -> Result<Rule> {
+fn load_rule(rule: &protos::Rule, is_default: bool) -> Result<Rule> {
     let re = if is_default {
         if let Some(r) = rule.regex.as_ref() {
             return Err(anyhow!("default rule can't have regex. Had {r}"));
@@ -311,8 +320,7 @@ async fn load_rule(rule: &protos::Rule, is_default: bool) -> Result<Rule> {
             rule.backend
                 .as_ref()
                 .ok_or_else(|| anyhow!("rule missing backend"))?,
-        )
-        .await?,
+        )?,
     })
 }
 
@@ -363,8 +371,7 @@ async fn load_config(filename: &str) -> Result<Config> {
                     .default
                     .ok_or_else(|| anyhow!("default rule is missing"))?,
                 true,
-            )
-            .await?;
+            )?;
             if !rule.re.as_str().is_empty() {
                 return Err(anyhow!("default rule can't have regex"));
             }
@@ -372,7 +379,7 @@ async fn load_config(filename: &str) -> Result<Config> {
         },
     };
     for rule in protocfg.rules {
-        config.rules.push(load_rule(&rule, false).await?);
+        config.rules.push(load_rule(&rule, false)?);
     }
     Ok(config)
 }
@@ -1068,6 +1075,7 @@ struct CompleteHello {
 
 #[derive(Debug)]
 struct PendingConnection {
+    lookup: Option<tokio::task::Id>,
     client_addr: SocketAddr,
     initial_dcid: Vec<u8>,
     datagrams: Vec<Vec<u8>>,
@@ -1084,6 +1092,7 @@ impl PendingConnection {
         Self {
             client_addr,
             initial_dcid,
+            lookup: None,
             datagrams: Vec::new(),
             buffered_bytes: 0,
             crypto: CryptoReassembly::default(),
@@ -1132,7 +1141,14 @@ impl Connection {
     }
 }
 
+struct BackendLookup {
+    key: (SocketAddr, Vec<u8>),
+    route: Route,
+    result: Result<SocketAddr>,
+}
+
 struct Router {
+    lookups: tokio::task::JoinSet<BackendLookup>,
     limits: Limits,
     pending_bytes: usize,
     sni_labels: sni_labels::SniLabels,
@@ -1160,6 +1176,7 @@ impl Router {
     fn new(config: Arc<Config>, idle_timeout: Duration) -> Self {
         Self {
             config,
+            lookups: tokio::task::JoinSet::new(),
             limits: Limits::default(),
             pending_bytes: 0,
             sni_labels: sni_labels::SniLabels::default(),
@@ -1535,6 +1552,10 @@ impl Router {
             .pending_bytes
             .set(i64::try_from(self.pending_bytes).unwrap_or(i64::MAX));
         pending.last_seen = now;
+        // Validate these retransmissions against the accepted hello before flushing.
+        if pending.lookup.is_some() {
+            return Ok(None);
+        }
         for (offset, data) in crypto_frames {
             pending
                 .crypto
@@ -1606,7 +1627,7 @@ impl Router {
         let CompleteHello { sni, bytes: hello } = match progress {
             Ok(Some(progress)) => progress,
             Ok(None) => {
-                trace!("waiting for more QUIC Initial CRYPTO data from {peer}");
+                trace!("QUIC Initial from {peer} still pending");
                 return Ok(());
             }
             Err(reason) => {
@@ -1616,11 +1637,87 @@ impl Router {
             }
         };
         self.record_sni(sni.as_deref());
-        let Some(mut pending) = self.remove_pending(&pending_key) else {
+        let route = self.route_for_sni(peer, sni)?;
+        self.metrics
+            .routing_latency
+            .observe(self.pending[&pending_key].created.elapsed().as_secs_f64() * 1000.0);
+        if let Backend::Host(host) = &route.backend {
+            if self.lookups.len() >= self.limits.pending_handshakes {
+                self.remove_pending(&pending_key);
+                self.metrics
+                    .dropped("pending_handshake_limit", buffered_count + 1);
+                return Ok(());
+            }
+            let host = host.clone();
+            let timeout = self.pending_timeout();
+            let pending = self
+                .pending
+                .get_mut(&pending_key)
+                .expect("buffered Initial");
+            pending.crypto = CryptoReassembly::default();
+            pending.hello = hello;
+            let remaining = timeout.saturating_sub(pending.created.elapsed());
+            let task = self.lookups.spawn(async move {
+                let result = tokio::time::timeout(remaining, resolve_one_addr(&host))
+                    .await
+                    .context("backend lookup timed out")
+                    .and_then(|result| result);
+                BackendLookup {
+                    key: pending_key,
+                    route,
+                    result,
+                }
+            });
+            pending.lookup = Some(task.id());
             return Ok(());
+        }
+        let mut pending = self.remove_pending(&pending_key).expect("buffered Initial");
+        pending.hello = hello;
+        self.flush_initial(pending, route, backend_events).await
+    }
+
+    fn pending_timeout(&self) -> Duration {
+        self.config
+            .handshake_timeout
+            .unwrap_or(self.idle_timeout)
+            .min(self.idle_timeout)
+    }
+
+    async fn finish_lookup(
+        &mut self,
+        id: tokio::task::Id,
+        lookup: BackendLookup,
+        backend_events: &tokio::sync::mpsc::Sender<BackendDatagram>,
+    ) -> Result<()> {
+        // Cleanup may have expired this peer/DCID and admitted a new handshake.
+        if self.pending.get(&lookup.key).and_then(|p| p.lookup) != Some(id) {
+            return Ok(());
+        }
+        let pending = self.remove_pending(&lookup.key).expect("matching lookup");
+        if pending.created.elapsed() >= self.pending_timeout() {
+            self.metrics
+                .dropped("pending_timeout", pending.datagrams.len());
+            return Ok(());
+        }
+        let addr = lookup
+            .result
+            .inspect_err(|_| self.metrics.dropped("backend_dns", pending.datagrams.len()))?;
+        let route = Route {
+            backend: Backend::Udp { addr },
+            ..lookup.route
         };
+        self.flush_initial(pending, route, backend_events).await
+    }
+
+    async fn flush_initial(
+        &mut self,
+        pending: PendingConnection,
+        route: Route,
+        backend_events: &tokio::sync::mpsc::Sender<BackendDatagram>,
+    ) -> Result<()> {
         // The backend may resolve conflicting fragments differently than we do.
-        let accepted = AcceptedHellos::from([(pending.initial_dcid.clone(), hello.clone())]);
+        let accepted =
+            AcceptedHellos::from([(pending.initial_dcid.clone(), pending.hello.clone())]);
         if let Some(reason) = pending
             .datagrams
             .iter()
@@ -1629,11 +1726,6 @@ impl Router {
             self.metrics.dropped(reason, pending.datagrams.len());
             return Ok(());
         }
-        pending.hello = hello;
-        let route = self.route_for_sni(peer, sni)?;
-        self.metrics
-            .routing_latency
-            .observe(pending.created.elapsed().as_secs_f64() * 1000.0);
         self.establish_and_flush(pending, route, backend_events)
             .await
     }
@@ -1925,11 +2017,7 @@ impl Router {
         self.lb_paths
             .retain(|_, id| self.connections.contains_key(id));
 
-        let pending_timeout = self
-            .config
-            .handshake_timeout
-            .unwrap_or(self.idle_timeout)
-            .min(self.idle_timeout);
+        let pending_timeout = self.pending_timeout();
         self.pending.retain(|_, pending| {
             let keep = now.duration_since(pending.last_seen) < pending_timeout
                 && now.duration_since(pending.created) < pending_timeout;
@@ -2033,6 +2121,13 @@ async fn mainloop(
                 if let Err(e) = router.handle_datagram(peer, packet, &backend_tx).await {
                     router.metrics.errors.with_label_values(&["client"]).inc();
                     warn!("handling client UDP datagram from {peer}: {e:#}");
+                }
+            }
+            lookup = router.lookups.join_next_with_id(), if !router.lookups.is_empty() => {
+                let (id, lookup) = lookup.context("missing backend lookup")??;
+                if let Err(e) = router.finish_lookup(id, lookup, &backend_tx).await {
+                    router.metrics.errors.with_label_values(&["backend"]).inc();
+                    warn!("setting up resolved backend: {e:#}");
                 }
             }
             datagram = backend_rx.recv() => {
@@ -3657,7 +3752,7 @@ default: <
         .await?;
         match &config.rules[0].backend {
             Backend::Udp { addr } => assert_eq!(addr.to_string(), "[::1]:8443"),
-            Backend::Null => panic!("unexpected null backend"),
+            Backend::Null | Backend::Host(_) => panic!("expected numeric backend"),
         }
         Ok(())
     }
@@ -4095,7 +4190,7 @@ default: <
                 }),
                 ..Default::default()
             };
-            let rule = load_rule(&rule, false).await?;
+            let rule = load_rule(&rule, false)?;
             assert_eq!(
                 rule.re.is_match(hostname),
                 expected,

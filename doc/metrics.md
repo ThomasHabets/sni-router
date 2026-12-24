@@ -91,6 +91,10 @@ names and names longer than 255 bytes are counted under `<other>`, without
 changing SNI routing. The reserved `<unknown>` and `<missing>` labels remain
 available independently of that limit.
 
+HTTP/3 handshakes waiting for backend DNS count toward the pending handshake
+and byte limits. Lookup failures increment `quic_routing_dropped_datagrams_total`
+with reason `backend_dns`. Expired handshakes use `pending_timeout`.
+
 Resource drops are counted by `quic_routing_dropped_datagrams_total` with reasons
 `path_limit`, `client_path_limit`, `clienthello_limit`, `pending_handshake_limit`,
 `client_pending_handshake_limit`, `pending_bytes_limit`,

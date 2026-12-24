@@ -134,8 +134,8 @@ blocked connections, TCP handshake outcomes, and HTTP/3 routing counters.
 
 Both routers wait for a valid initial configuration before serving traffic.
 Send SIGHUP to reload in the background. The current configuration stays
-active while the router reads files, validates rules and resolves HTTP/3
-backends. A failed reload leaves it active. Existing TCP connections and
+active while the router reads files, validates rules and resolves QUIC-LB
+server addresses. A failed reload leaves it active. Existing TCP connections and
 HTTP/3 paths keep their original routing.
 
 Reloads run one at a time. Additional signals during a load queue at most
@@ -154,9 +154,13 @@ is logged. With `--restrict-dirs`, include the paths needed to read
 Build with `cargo build --no-default-features` to use Tokio's system resolver
 instead. Numeric backend addresses bypass DNS in either build.
 
-TCP backend names are resolved for each new connection. HTTP/3 backend names
-are resolved when loading the configuration; send SIGHUP to refresh their
-configured addresses. Existing connections retain their selected backend.
+TCP and HTTP/3 resolve a rule's backend hostname when the rule accepts a
+new connection. HTTP/3 uses the first address returned and keeps forwarding
+other traffic while DNS is pending. A lookup failure drops that handshake.
+Established paths retain their selected backend.
+
+The separate QUIC-LB server ID table is resolved at configuration load time.
+Send SIGHUP to refresh those addresses.
 
 ## Privileges
 
