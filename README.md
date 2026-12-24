@@ -162,6 +162,14 @@ The `sni` counter records the client-provided hostname only after a routing rule
 matches and its ACL accepts; unmatched and missing names use the fixed labels
 `<unknown>` and `<missing>`.
 
+`frontend_handshake_outcomes_total{error="OK"}` counts successful TCP frontend
+TLS handshakes before kTLS setup. Sum across `error` to count all finished
+attempts, including failures and cancellations. Rustls errors retain their
+type and subtype, such as `InvalidCertificate(UnknownIssuer)`, without
+certificate names, timestamps, or arbitrary error messages. I/O failures use
+the error kind. `Cancelled` includes handshake and lifetime timeouts.
+Connections rejected before frontend TLS starts are excluded.
+
 `frontend_handshakes` also records the actual TLS SNI on successful frontend
 handshakes, including default frontend-TLS routes.
 

@@ -114,6 +114,19 @@ fn bounded_label<'a>(labels: &Mutex<sni_labels::SniLabels>, name: &'a str) -> &'
     labels.lock().expect("SNI label lock poisoned").label(name)
 }
 
+static FRONTEND_OUTCOMES: LazyLock<prometheus::IntCounterVec> = LazyLock::new(|| {
+    let metric = prometheus::IntCounterVec::new(
+        prometheus::Opts::new(
+            "frontend_handshake_outcomes_total",
+            "Frontend TLS handshake attempts by outcome",
+        ),
+        &["error"],
+    )
+    .unwrap();
+    REGISTRY.register(Box::new(metric.clone())).unwrap();
+    metric
+});
+
 static FRONTEND_HANDSHAKES: LazyLock<prometheus::IntCounterVec> = LazyLock::new(|| {
     let metric = prometheus::IntCounterVec::new(
         prometheus::Opts::new("frontend_handshakes", "Frontend TLS handshakes performed."),
@@ -1113,14 +1126,80 @@ fn record_frontend_handshake(tls: &rustls::ServerConnection) {
     );
 }
 
-/// Perform TLS handshake and setsockopt with kTLS.
-///
-/// Returns the new stream and the new initial bytes.
-async fn tls_handshake(
-    mut stream: tokio::net::TcpStream,
+// Keep only enum names for payloads containing peer data, certificate
+// names, timestamps, or arbitrary error strings.
+fn variant_name(value: &impl std::fmt::Debug) -> String {
+    let mut name = format!("{value:?}");
+    if let Some(end) = name.find(['(', ' ', '{']) {
+        name.truncate(end);
+    }
+    name
+}
+
+fn handshake_error(err: &anyhow::Error) -> String {
+    use rustls::{Error, InvalidMessage};
+    if let Some(err) = err.downcast_ref::<Error>() {
+        return match err {
+            Error::InvalidCertificate(reason) => {
+                format!("InvalidCertificate({})", variant_name(reason))
+            }
+            Error::InvalidCertRevocationList(reason) => {
+                format!("InvalidCertRevocationList({})", variant_name(reason))
+            }
+            Error::PeerIncompatible(reason) => {
+                format!("PeerIncompatible({})", variant_name(reason))
+            }
+            Error::AlertReceived(alert) => format!("AlertReceived({})", variant_name(alert)),
+            Error::InvalidMessage(InvalidMessage::DuplicateExtension(_)) => {
+                "InvalidMessage(DuplicateExtension)".into()
+            }
+            Error::InvalidMessage(InvalidMessage::UnsupportedKeyExchangeAlgorithm(alg)) => format!(
+                "InvalidMessage(UnsupportedKeyExchangeAlgorithm({}))",
+                variant_name(alg)
+            ),
+            Error::InappropriateMessage {
+                expect_types,
+                got_type,
+            } => format!(
+                "InappropriateMessage(expected={expect_types:?}, got={})",
+                variant_name(got_type)
+            ),
+            Error::InappropriateHandshakeMessage {
+                expect_types,
+                got_type,
+            } => format!(
+                "InappropriateHandshakeMessage(expected={expect_types:?}, got={})",
+                variant_name(got_type)
+            ),
+            Error::InvalidMessage(_)
+            | Error::PeerMisbehaved(_)
+            | Error::InvalidEncryptedClientHello(_)
+            | Error::InconsistentKeys(_) => format!("{err:?}"),
+            _ => variant_name(err),
+        };
+    }
+    if let Some(io) = err.downcast_ref::<std::io::Error>() {
+        return format!("IO({:?})", io.kind());
+    }
+    "InternalError".into()
+}
+
+// Outer handshake and lifetime deadlines can drop the future at any await.
+struct HandshakeOutcome(std::borrow::Cow<'static, str>);
+
+impl Drop for HandshakeOutcome {
+    fn drop(&mut self) {
+        FRONTEND_OUTCOMES
+            .with_label_values(&[self.0.as_ref()])
+            .inc();
+    }
+}
+
+async fn frontend_handshake(
+    stream: &mut tokio::net::TcpStream,
     mut bytes: Vec<u8>,
     cfg: Arc<rustls::ServerConfig>,
-) -> Result<(tokio::net::TcpStream, Vec<u8>)> {
+) -> Result<(rustls::ServerConnection, Vec<u8>)> {
     use tokio::io::AsyncWriteExt;
 
     debug!("Handshaking…");
@@ -1136,11 +1215,11 @@ async fn tls_handshake(
     loop {
         // Read no further than the next record. In particular, receiving
         // Finished must not pull a prefix of application data out of the socket.
-        ensure_bytes_available(&mut stream, &mut bytes, 5)
+        ensure_bytes_available(stream, &mut bytes, 5)
             .await
             .context("reading TLS handshake record header")?;
         let len = tls_record_len(&bytes)?;
-        ensure_bytes_available(&mut stream, &mut bytes, len)
+        ensure_bytes_available(stream, &mut bytes, len)
             .await
             .context("reading TLS handshake record payload")?;
         process_tls_record(&mut tls, &bytes[..len], &mut plaintext)?;
@@ -1162,49 +1241,64 @@ async fn tls_handshake(
             HANDSHAKE_LATENCY.observe(handshake_start.elapsed().as_secs_f64() * 1000.0);
 
             record_frontend_handshake(&tls);
-            // Enable initial TLS option.
-            let ulp_name = b"tls\0";
-            let rc = unsafe {
-                libc::setsockopt(
-                    stream.as_raw_fd(),
-                    libc::SOL_TCP,
-                    libc::TCP_ULP,
-                    ulp_name.as_ptr().cast(),
-                    ulp_name.len().try_into()?,
-                )
-            };
-            if rc < 0 {
-                let err = std::io::Error::last_os_error();
-                return Err(anyhow!("setsockopt(SOL_TCP/TCP_ULP)=>{rc}: {err}"));
-            }
-
-            // Hand over keys.
-            let suite = tls
-                .negotiated_cipher_suite()
-                .ok_or(anyhow!("failed to get negotiated cipher suite"))?;
-            let keys = tls.dangerous_extract_secrets().context("extracting keys")?;
-            let tls_rx =
-                ktls::CryptoInfo::from_rustls(suite, keys.rx).context("extracting rx keys")?;
-            let tls_tx =
-                ktls::CryptoInfo::from_rustls(suite, keys.tx).context("extracting tx keys")?;
-            for (name, s) in [(libc::TLS_RX, tls_rx), (libc::TLS_TX, tls_tx)] {
-                let rc = unsafe {
-                    libc::setsockopt(
-                        stream.as_raw_fd(),
-                        libc::SOL_TLS,
-                        name,
-                        s.as_ptr(),
-                        s.size().try_into()?,
-                    )
-                };
-                if rc < 0 {
-                    let err = std::io::Error::last_os_error();
-                    return Err(anyhow!("setsockopt(SOL_TLS)=>{rc}: {err}"));
-                }
-            }
-            return Ok((stream, plaintext));
+            return Ok((tls, plaintext));
         }
     }
+}
+
+/// Complete frontend TLS before installing the negotiated keys in kTLS.
+async fn tls_handshake(
+    mut stream: tokio::net::TcpStream,
+    bytes: Vec<u8>,
+    cfg: Arc<rustls::ServerConfig>,
+) -> Result<(tokio::net::TcpStream, Vec<u8>)> {
+    let mut outcome = HandshakeOutcome("Cancelled".into());
+    let result = frontend_handshake(&mut stream, bytes, cfg).await;
+    outcome.0 = match &result {
+        Ok(_) => "OK".into(),
+        Err(err) => handshake_error(err).into(),
+    };
+    drop(outcome);
+    let (tls, plaintext) = result?;
+    // Enable initial TLS option.
+    let ulp_name = b"tls\0";
+    let rc = unsafe {
+        libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_TCP,
+            libc::TCP_ULP,
+            ulp_name.as_ptr().cast(),
+            ulp_name.len().try_into()?,
+        )
+    };
+    if rc < 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(anyhow!("setsockopt(SOL_TCP/TCP_ULP)=>{rc}: {err}"));
+    }
+
+    // Hand over keys.
+    let suite = tls
+        .negotiated_cipher_suite()
+        .ok_or(anyhow!("failed to get negotiated cipher suite"))?;
+    let keys = tls.dangerous_extract_secrets().context("extracting keys")?;
+    let tls_rx = ktls::CryptoInfo::from_rustls(suite, keys.rx).context("extracting rx keys")?;
+    let tls_tx = ktls::CryptoInfo::from_rustls(suite, keys.tx).context("extracting tx keys")?;
+    for (name, s) in [(libc::TLS_RX, tls_rx), (libc::TLS_TX, tls_tx)] {
+        let rc = unsafe {
+            libc::setsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_TLS,
+                name,
+                s.as_ptr(),
+                s.size().try_into()?,
+            )
+        };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(anyhow!("setsockopt(SOL_TLS)=>{rc}: {err}"));
+        }
+    }
+    Ok((stream, plaintext))
 }
 
 fn split_host_port(addr: &str) -> Option<(&str, u16)> {
