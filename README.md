@@ -15,7 +15,7 @@ existing connections.
 
 ## Example config
 
-```
+```textproto
 rules: <
         regex: "disabled[.]example[.]com"
         backend: <
@@ -279,6 +279,18 @@ only complete TLS records already buffered in userspace are processed into
 plaintext for handoff. Later application ciphertext stays on the socket for
 kTLS, so queued application data does not enlarge the handoff datagram.
 
+## TCP proxying backend with DNS resolving to multiple addresess
+
+If a backend resolves to multiple addresses, then they are tried in the naive
+sequential order.
+
+If needed, future work can add a happy eyeball hedging establishing connection
+and (if applicable) handshaking backend TLS. But it's not been needed yet.
+
+Likewise, there's no backend load balancing algorithm at all. Doing this right
+is non-trivial, so until we need the full proper solution, we do it the naive
+way.
+
 ## HTTP/3 / QUIC routing
 
 The `sni-router-h3` binary listens on UDP and routes QUIC v1 / HTTP/3 traffic.
@@ -337,7 +349,7 @@ address and TCP-only options such as `proxy_header`, `pass`, `frontend_tls`, and
 sni-router-h3 --listen [::]:443 --config h3.conf
 ```
 
-```
+```textproto
 rules: <
         regex: "(www[.]|)example[.]com"
         backend: <
