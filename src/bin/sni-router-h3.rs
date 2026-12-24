@@ -180,6 +180,7 @@ struct AclRule {
 
 #[derive(Debug, Clone)]
 struct Rule {
+    pattern: std::sync::Arc<str>,
     re: regex::Regex,
     backend: Backend,
     acl: Acl,
@@ -292,6 +293,7 @@ async fn load_rule(rule: &protos::Rule, is_default: bool) -> Result<Rule> {
             .ok_or_else(|| anyhow!("No regex supplied in rule"))?
     };
     Ok(Rule {
+        pattern: rule.regex.as_deref().unwrap_or("<default>").into(),
         re: if is_default {
             regex::Regex::new(re)?
         } else {
@@ -1217,6 +1219,10 @@ impl Router {
                     }
                     protos::AclAction::Continue => {}
                     protos::AclAction::Drop => {
+                        self.metrics
+                            .blocked
+                            .with_label_values(&[rule.pattern.as_ref(), "acl"])
+                            .inc();
                         return Ok(Route {
                             backend: Backend::Null,
                             timeout: min_timeout(self.config.max_lifetime, rule.timeout),
@@ -1237,7 +1243,13 @@ impl Router {
             backend: match acl_action(&self.config.default.acl, &peer) {
                 protos::AclAction::Accept => self.config.default.backend.clone(),
                 protos::AclAction::Unspecified => bail!("unspecified default ACL action"),
-                protos::AclAction::Drop | protos::AclAction::Continue => Backend::Null,
+                protos::AclAction::Drop | protos::AclAction::Continue => {
+                    self.metrics
+                        .blocked
+                        .with_label_values(&[self.config.default.pattern.as_ref(), "acl"])
+                        .inc();
+                    Backend::Null
+                }
             },
             timeout: min_timeout(self.config.max_lifetime, self.config.default.timeout),
             sni,

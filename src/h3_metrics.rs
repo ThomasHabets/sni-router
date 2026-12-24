@@ -8,6 +8,7 @@ pub(crate) struct Metrics {
     pub active_paths: IntGauge,
     pub pending: IntGauge,
     pub pending_bytes: IntGauge,
+    pub blocked: IntCounterVec,
     pub sni: IntCounterVec,
     pub routing_latency: Histogram,
     pub client: Traffic,
@@ -69,6 +70,10 @@ impl Default for Metrics {
             pending_bytes: register!(IntGauge::new(
                 "quic_pending_initial_bytes",
                 "Buffered Initial datagram bytes across pending handshakes"
+            )),
+            blocked: register!(IntCounterVec::new(
+                Opts::new("blocked_total", "Routing or client authentication denials"),
+                &["regex", "reason"]
             )),
             sni: register!(IntCounterVec::new(
                 Opts::new(

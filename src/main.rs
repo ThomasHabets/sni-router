@@ -85,6 +85,16 @@ static ACCEPTS: LazyLock<prometheus::IntCounter> = LazyLock::new(|| {
     metric
 });
 
+static BLOCKED: LazyLock<prometheus::IntCounterVec> = LazyLock::new(|| {
+    let metric = prometheus::IntCounterVec::new(
+        prometheus::Opts::new("blocked_total", "Routing or client authentication denials"),
+        &["regex", "reason"],
+    )
+    .unwrap();
+    REGISTRY.register(Box::new(metric.clone())).unwrap();
+    metric
+});
+
 static SNI: LazyLock<prometheus::IntCounterVec> = LazyLock::new(|| {
     let metric = prometheus::IntCounterVec::new(
         prometheus::Opts::new("sni", "Clienthellos with SNI"),
@@ -517,6 +527,7 @@ fn load_rule(rule: &protos::Rule, is_default: bool, allow_keylogging: bool) -> R
             .ok_or(anyhow!("No regex supplied in rule"))?
     };
     Ok(Rule {
+        pattern: rule.regex.as_deref().unwrap_or("<default>").into(),
         re: if is_default {
             regex::Regex::new(re)?
         } else {
@@ -967,6 +978,7 @@ struct AclRule {
 
 #[derive(Debug)]
 struct Rule {
+    pattern: std::sync::Arc<str>,
     re: regex::Regex,
     backend: Backend,
     acl: Acl,
@@ -987,6 +999,7 @@ struct Config {
 ///
 /// The rule deadline includes time already spent connecting to the backend.
 struct RoutedConnection {
+    pattern: Arc<str>,
     sni: Option<String>,
     backend: ConnectedBackend,
     deadline: Option<tokio::time::Instant>,
@@ -1031,9 +1044,15 @@ fn process_tls_record(
         if tls.read_tls(&mut cursor).context("reading TLS")? == 0 {
             bail!("TLS handshake stopped consuming buffered input");
         }
-        let io = tls
-            .process_new_packets()
-            .context("processing TLS packets")?;
+        let io = match tls.process_new_packets() {
+            Err(err @ rustls::Error::NoCertificatesPresented) => {
+                return Err(anyhow::Error::new(err).context(ClientCertRejected::Missing));
+            }
+            Err(err @ rustls::Error::InvalidCertificate(_)) => {
+                return Err(anyhow::Error::new(err).context(ClientCertRejected::Invalid));
+            }
+            result => result.context("processing TLS packets")?,
+        };
         let count = io.plaintext_bytes_to_read();
         if count > 0 {
             let start = plaintext.len();
@@ -1473,6 +1492,30 @@ fn connect_or_handoff_backend<'a>(
     })
 }
 
+// Only mark frontend certificate errors. A backend TLS connection can
+// produce the same rustls errors while verifying the upstream server.
+#[derive(Debug)]
+enum ClientCertRejected {
+    Missing,
+    Invalid,
+}
+
+impl std::fmt::Display for ClientCertRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("client certificate rejected")
+    }
+}
+
+fn record_client_rejection(err: &anyhow::Error, pattern: &str) {
+    if let Some(rejection) = err.downcast_ref::<ClientCertRejected>() {
+        let reason = match rejection {
+            ClientCertRejected::Missing => "mtls_missing",
+            ClientCertRejected::Invalid => "mtls_invalid",
+        };
+        BLOCKED.with_label_values(&[pattern, reason]).inc();
+    }
+}
+
 /// Start the rule lifetime once, before connecting or handing off the stream.
 async fn connect_rule(
     id: usize,
@@ -1488,11 +1531,13 @@ async fn connect_rule(
     let backend = if let Some(deadline) = deadline {
         tokio::time::timeout_at(deadline, fut)
             .await
-            .context("backend connect/handoff timeout")??
+            .context("backend connect/handoff timeout")?
     } else {
-        fut.await?
-    };
+        fut.await
+    }
+    .inspect_err(|err| record_client_rejection(err, &rule.pattern))?;
     Ok(RoutedConnection {
+        pattern: rule.pattern.clone(),
         sni,
         backend,
         deadline,
@@ -1542,6 +1587,9 @@ async fn route_and_connect(
                         }
                         protos::AclAction::Continue => continue,
                         protos::AclAction::Drop => {
+                            BLOCKED
+                                .with_label_values(&[rule.pattern.as_ref(), "acl"])
+                                .inc();
                             return Err(anyhow!("rejected by ACL to {sni:?} (rule {})", rule.re));
                         }
                         protos::AclAction::Accept => {}
@@ -1564,6 +1612,9 @@ async fn route_and_connect(
         protos::AclAction::Accept => {}
         protos::AclAction::Unspecified => bail!("unspecified default ACL action"),
         protos::AclAction::Drop | protos::AclAction::Continue => {
+            BLOCKED
+                .with_label_values(&[config.default.pattern.as_ref(), "acl"])
+                .inc();
             bail!("rejected by default ACL");
         }
     }
@@ -1604,7 +1655,7 @@ async fn handle_conn(
         }
     } else {
         fut.await
-    }
+    }.inspect_err(|err| record_client_rejection(err, &routed.pattern))
 }
 
 /// An accepted connection. If it came from a TCP listener we expect the initial

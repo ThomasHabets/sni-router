@@ -125,6 +125,16 @@ This is inherent to SNI routing.
 
 `::/0` filter also matches all IPv4 addresses.
 
+## Blocked connections
+
+Both routers export `blocked_total{regex,reason}`. The `regex` label is the
+configured expression exactly as written, or `<default>` for the default rule.
+Rules with identical expressions share a counter. A final ACL denial counts
+as `reason="acl"`. Continuing to another rule does not count as a denial.
+TCP records `reason="mtls_missing"` when the client omits a required
+certificate and `reason="mtls_invalid"` when verification of a presented
+certificate fails. HTTP/3 passes TLS through to the backend.
+
 ## TCP metrics
 
 The TCP `sni-router` collects Prometheus metrics and can push them to a gateway
