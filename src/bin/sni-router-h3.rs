@@ -2079,7 +2079,7 @@ fn main() -> Result<()> {
     privs::check_root(opt.allow_root)?;
 
     tracing_subscriber::fmt()
-        .with_env_filter(&opt.verbose)
+        .with_env_filter(metrics_push::log_filter(&opt.verbose))
         .with_writer(std::io::stderr)
         .event_format(tracing_subscriber::fmt::format().with_ansi(false))
         .init();

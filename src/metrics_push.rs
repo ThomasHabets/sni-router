@@ -89,13 +89,33 @@ fn make_pusher(url: &str, identity: Option<&reqwest::Identity>) -> Result<Pusher
 }
 
 fn push(registry: &prometheus::Registry, job: &str, pusher: &Pusher) -> Result<()> {
-    tracing::info!("Pushing metrics");
     pusher.push_all(
         job,
         &HashMap::from([("instance", HOSTNAME.as_str())]),
         registry.gather(),
     )?;
     Ok(())
+}
+
+// The crate logs its own untimed success message in handle_response.
+pub(crate) fn log_filter(verbose: &str) -> tracing_subscriber::EnvFilter {
+    tracing_subscriber::EnvFilter::new(verbose)
+        .add_directive("prometheus_push::utils=warn".parse().unwrap())
+}
+
+fn push_once(
+    registry: &prometheus::Registry,
+    config: &Config,
+    pusher: &mut Option<Pusher>,
+) -> Result<()> {
+    let client = match pusher {
+        Some(client) => client,
+        None => pusher.insert(
+            make_pusher(&config.url, config.identity.as_ref())
+                .context("initializing Prometheus pusher")?,
+        ),
+    };
+    push(registry, &config.job, client)
 }
 
 pub(crate) fn start(
@@ -119,18 +139,18 @@ pub(crate) fn start(
                 };
                 let mut pusher = None;
                 loop {
-                    if pusher.is_none() {
-                        match make_pusher(&config.url, config.identity.as_ref()) {
-                            Ok(client) => pusher = Some(client),
-                            Err(err) => {
-                                tracing::error!("failed to initialize prometheus pusher: {err}");
-                            }
+                    let start = std::time::Instant::now();
+                    let result = push_once(&registry, &config, &mut pusher);
+                    let elapsed_ms = start.elapsed().as_millis();
+                    match result {
+                        Ok(()) => tracing::info!(elapsed_ms, "Pushed Prometheus metrics"),
+                        Err(err) => {
+                            let error = format!("{err:#}").replace(['\r', '\n'], " ");
+                            tracing::error!(
+                                elapsed_ms,
+                                "Failed to push Prometheus metrics: {error}"
+                            );
                         }
-                    }
-                    if let Some(client) = &pusher
-                        && let Err(err) = push(&registry, &config.job, client)
-                    {
-                        tracing::error!("failed to push prometheus metrics: {err}");
                     }
                     match runtime.block_on(async {
                         tokio::time::timeout(interval, settings.changed()).await
