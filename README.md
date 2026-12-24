@@ -94,9 +94,6 @@ default: <
 
 ## ACLs and backends shared between names
 
-SNI matching ignores case and one trailing dot, so `ADMIN.example.com.` matches
-the rule for `admin[.]example[.]com`.
-
 An ACL matches client addresses, but which rule's ACL applies is chosen by the
 SNI, and the SNI is whatever the client claims. The router does not check it
 against the HTTP `Host` header or `:authority`.
@@ -123,6 +120,8 @@ In other words, it's your responsibility to set up an environment such that it's
 not possible for an attacker to set up the connection with a lax ACL and no
 mTLS, but be routed to a backend that handles both this "public" host, and one
 that should be more locked down. Keep backends separated.
+
+This is inherent to SNI routing.
 
 `::/0` filter also matches all IPv4 addresses.
 
