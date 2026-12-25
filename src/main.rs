@@ -1198,13 +1198,29 @@ impl Drop for HandshakeOutcome<'_> {
     }
 }
 
+const TLS_ALERT_FLUSH_TIMEOUT: tokio::time::Duration = tokio::time::Duration::from_secs(1);
+
+async fn flush_frontend_tls(
+    stream: &mut tokio::net::TcpStream,
+    tls: &mut rustls::ServerConnection,
+) -> Result<()> {
+    let mut output = Vec::new();
+    while tls.wants_write() {
+        output.clear();
+        tls.write_tls(&mut output).context("writing TLS")?;
+        stream
+            .write_all(&output)
+            .await
+            .context("writing as part of handshake")?;
+    }
+    Ok(())
+}
+
 async fn frontend_handshake(
     stream: &mut tokio::net::TcpStream,
     mut bytes: Vec<u8>,
     cfg: Arc<rustls::ServerConfig>,
 ) -> Result<(rustls::ServerConnection, Vec<u8>)> {
-    use tokio::io::AsyncWriteExt;
-
     debug!("Handshaking…");
     let handshake_start = std::time::Instant::now();
 
@@ -1225,20 +1241,25 @@ async fn frontend_handshake(
         ensure_bytes_available(stream, &mut bytes, len)
             .await
             .context("reading TLS handshake record payload")?;
-        process_tls_record(&mut tls, &bytes[..len], &mut plaintext)?;
+        let processed =
+            process_tls_record(&mut tls, &bytes[..len], &mut plaintext).and_then(|()| {
+                if !tls.is_handshaking() {
+                    process_buffered_tls_records(&mut tls, &bytes[len..], &mut plaintext)?;
+                }
+                Ok(())
+            });
+        if let Err(err) = processed {
+            // rustls can queue a fatal alert before returning an error. Never
+            // let a failed alert write mask the original handshake failure.
+            let _ = tokio::time::timeout(
+                TLS_ALERT_FLUSH_TIMEOUT,
+                flush_frontend_tls(stream, &mut tls),
+            )
+            .await;
+            return Err(err);
+        }
         bytes.drain(..len);
-        if !tls.is_handshaking() {
-            process_buffered_tls_records(&mut tls, &bytes, &mut plaintext)?;
-        }
-
-        while tls.wants_write() {
-            let mut output = Vec::new();
-            tls.write_tls(&mut output).context("writing TLS")?;
-            stream
-                .write_all(&output)
-                .await
-                .context("writing as part of handshake")?;
-        }
+        flush_frontend_tls(stream, &mut tls).await?;
         let still_handshaking = tls.is_handshaking();
         if !still_handshaking {
             HANDSHAKE_LATENCY.observe(handshake_start.elapsed().as_secs_f64() * 1000.0);
