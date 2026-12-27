@@ -11,6 +11,9 @@
 mod cid_routes;
 #[path = "../config_loader.rs"]
 mod config_loader;
+#[path = "../downstream.rs"]
+mod downstream;
+use downstream::Protocol;
 #[path = "../h3_metrics.rs"]
 mod metrics;
 #[path = "../metrics_push.rs"]
@@ -43,7 +46,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::Parser;
 use ring::aead;
 use ring::hkdf;
-use socket2::{Domain, Protocol, Socket, Type};
+use socket2::{Domain, Socket, Type};
 use tokio::net::UdpSocket;
 use tracing::{debug, error, info, trace, warn};
 
@@ -493,6 +496,7 @@ impl ProxySockets {
 }
 
 struct BackendDatagram {
+    protocol: Protocol,
     conn_id: usize,
     packet: Packet,
 }
@@ -1200,15 +1204,12 @@ impl Router {
         self.pending_bytes -= pending.buffered_bytes;
         self.client_pending.remove(pending.client_addr);
         self.metrics
-            .pending_bytes
-            .set(i64::try_from(self.pending_bytes).unwrap_or(i64::MAX));
-        self.metrics
-            .pending
-            .set(i64::try_from(self.pending.len()).unwrap_or(i64::MAX));
+            .for_peer(pending.client_addr)
+            .remove_pending(pending.buffered_bytes);
         Some(pending)
     }
 
-    fn record_sni(&mut self, sni: Option<&str>) {
+    fn record_sni(&mut self, peer: SocketAddr, sni: Option<&str>) {
         let label = match sni {
             Some(name) if self.config.rules.iter().any(|rule| rule.re.is_match(name)) => {
                 self.sni_labels.label(name)
@@ -1216,7 +1217,11 @@ impl Router {
             Some(_) => "<unknown>",
             None => "<missing>",
         };
-        self.metrics.sni.with_label_values(&[label]).inc();
+        self.metrics
+            .for_peer(peer)
+            .sni
+            .with_label_values(&[label])
+            .inc();
     }
 
     fn set_config(&mut self, config: Arc<Config>) {
@@ -1224,6 +1229,7 @@ impl Router {
     }
 
     fn route_for_sni(&self, peer: SocketAddr, sni: Option<String>) -> Result<Route> {
+        let protocol = Protocol::of(peer);
         let peer = peer_ip_v6(peer);
         if let Some(sni_ref) = sni.as_deref() {
             for rule in &self.config.rules {
@@ -1237,6 +1243,7 @@ impl Router {
                     protos::AclAction::Continue => {}
                     protos::AclAction::Drop => {
                         self.metrics
+                            .for_protocol(protocol)
                             .blocked
                             .with_label_values(&[rule.pattern.as_ref(), "acl"])
                             .inc();
@@ -1262,6 +1269,7 @@ impl Router {
                 protos::AclAction::Unspecified => bail!("unspecified default ACL action"),
                 protos::AclAction::Drop | protos::AclAction::Continue => {
                     self.metrics
+                        .for_protocol(protocol)
                         .blocked
                         .with_label_values(&[self.config.default.pattern.as_ref(), "acl"])
                         .inc();
@@ -1279,16 +1287,16 @@ impl Router {
         packet: &[u8],
         backend_events: &tokio::sync::mpsc::Sender<BackendDatagram>,
     ) -> Result<()> {
-        self.metrics.client.received(packet.len());
+        self.metrics.for_peer(peer).client.received(packet.len());
         if packet.is_empty() {
-            self.metrics.dropped("malformed", 1);
+            self.metrics.for_peer(peer).dropped("malformed", 1);
             debug!("dropping empty QUIC datagram from {peer}");
             return Ok(());
         }
         let (long, conn_id) = match self.packet_connection_id(peer, packet) {
             Ok(route) => route,
             Err(e) => {
-                self.metrics.dropped("malformed", 1);
+                self.metrics.for_peer(peer).dropped("malformed", 1);
                 debug!("dropping datagram with malformed QUIC header from {peer}: {e}");
                 return Ok(());
             }
@@ -1327,18 +1335,18 @@ impl Router {
             if let Some(id) = self.lb_paths.get(&path_key).copied() {
                 let conn = &self.connections[&id];
                 if conn.expired(Instant::now(), self.idle_timeout) {
-                    self.metrics.dropped("expired", 1);
+                    self.metrics.for_peer(peer).dropped("expired", 1);
                     return Ok(());
                 }
                 return self.forward_established_client_datagram(id, peer, packet);
             }
             // Clients can't migrate before the handshake completes.
             if is_initial {
-                self.metrics.dropped("invalid_initial", 1);
+                self.metrics.for_peer(peer).dropped("invalid_initial", 1);
                 return Ok(());
             }
             if let Err(reason) = verify_client_datagram(packet, &AcceptedHellos::new()) {
-                self.metrics.dropped(reason, 1);
+                self.metrics.for_peer(peer).dropped(reason, 1);
                 return Ok(());
             }
             let mut pending = PendingConnection::new(peer, Vec::new(), Instant::now());
@@ -1392,14 +1400,14 @@ impl Router {
         validate_initial: bool,
     ) -> Result<()> {
         let Some(id) = self.peer_connection_id(peer, Instant::now()) else {
-            self.metrics.dropped("no_unique_peer", 1);
+            self.metrics.for_peer(peer).dropped("no_unique_peer", 1);
             debug!("no unique live peer affinity for {peer}");
             return Ok(());
         };
         if validate_initial {
             let conn = self.connections.get(&id).expect("live peer connection");
             if let Err(e) = decrypt_initial_packet_with_dcid(packet, Some(&conn.initial_key_dcid)) {
-                self.metrics.dropped("invalid_initial", 1);
+                self.metrics.for_peer(peer).dropped("invalid_initial", 1);
                 debug!("dropping Initial from {peer} that does not match connection id={id}: {e}");
                 return Ok(());
             }
@@ -1447,11 +1455,20 @@ impl Router {
         sockets: &mut ProxySockets,
         datagram: BackendDatagram,
     ) -> Result<()> {
-        self.metrics.backend.received(datagram.packet.len());
+        let connection = self.connections.get_mut(&datagram.conn_id);
+        let protocol = connection
+            .as_ref()
+            .map_or(datagram.protocol, |conn| Protocol::of(conn.client_addr));
+        self.metrics
+            .for_protocol(protocol)
+            .backend
+            .received(datagram.packet.len());
         let long = match parse_long_packet_cids(&datagram.packet) {
             Ok(long) => long,
             Err(e) => {
-                self.metrics.dropped("malformed_backend", 1);
+                self.metrics
+                    .for_protocol(protocol)
+                    .dropped("malformed_backend", 1);
                 debug!(
                     "dropping backend datagram for connection id={} with malformed QUIC header: {e}",
                     datagram.conn_id
@@ -1463,7 +1480,9 @@ impl Router {
             "Got backend packet for connection id={} with CIDS {long:?}",
             datagram.conn_id
         );
-        let BackendDatagram { conn_id, packet } = datagram;
+        let BackendDatagram {
+            conn_id, packet, ..
+        } = datagram;
         let retry_key_dcid = long
             .as_ref()
             .filter(|long| {
@@ -1474,13 +1493,15 @@ impl Router {
             .map(|long| long.scid.clone());
         let new_cid = long.and_then(|long| (!long.scid.is_empty()).then_some(long.scid));
         let client_addr = {
-            let Some(conn) = self.connections.get_mut(&conn_id) else {
-                self.metrics.dropped("stale_backend", 1);
+            let Some(conn) = connection else {
+                self.metrics
+                    .for_protocol(protocol)
+                    .dropped("stale_backend", 1);
                 return Ok(());
             };
             let now = Instant::now();
             if conn.expired(now, self.idle_timeout) {
-                self.metrics.dropped("expired", 1);
+                self.metrics.for_protocol(protocol).dropped("expired", 1);
                 return Ok(());
             }
             conn.last_seen = now;
@@ -1516,7 +1537,7 @@ impl Router {
             return self.forward_by_peer_affinity(peer, packet, false);
         }
         if long.version != QUIC_VERSION_1 || long.packet_type != QUIC_PACKET_TYPE_INITIAL {
-            self.metrics.dropped("unsupported_packet", 1);
+            self.metrics.for_peer(peer).dropped("unsupported_packet", 1);
             debug!(
                 "dropping unrouted long-header client datagram from {peer}: version={:#x} type={}",
                 long.version, long.packet_type
@@ -1539,7 +1560,7 @@ impl Router {
     ) -> std::result::Result<Option<CompleteHello>, &'static str> {
         let now = Instant::now();
         let pending = self.pending.entry(pending_key.clone()).or_insert_with(|| {
-            self.metrics.pending.inc();
+            self.metrics.for_peer(peer).pending.inc();
             self.client_pending.add(peer);
             PendingConnection::new(peer, pending_key.1.clone(), now)
         });
@@ -1549,8 +1570,9 @@ impl Router {
             .map_err(|_| "pending_handshake_limit")?;
         self.pending_bytes += packet.len();
         self.metrics
+            .for_peer(peer)
             .pending_bytes
-            .set(i64::try_from(self.pending_bytes).unwrap_or(i64::MAX));
+            .add(i64::try_from(packet.len()).expect("datagram size fits i64"));
         pending.last_seen = now;
         // Validate these retransmissions against the accepted hello before flushing.
         if pending.lookup.is_some() {
@@ -1587,14 +1609,14 @@ impl Router {
         backend_events: &tokio::sync::mpsc::Sender<BackendDatagram>,
     ) -> Result<()> {
         if packet.len() < MIN_INITIAL_DATAGRAM_SIZE {
-            self.metrics.dropped("undersized_initial", 1);
+            self.metrics.for_peer(peer).dropped("undersized_initial", 1);
             debug!("dropping undersized Initial datagram from {peer}");
             return Ok(());
         }
         let crypto_frames = match read_crypto_frames(&decrypted.payload) {
             Ok(frames) => frames,
             Err(e) => {
-                self.metrics.dropped("invalid_frames", 1);
+                self.metrics.for_peer(peer).dropped("invalid_frames", 1);
                 debug!("dropping QUIC Initial with unparsable frames from {peer}: {e}");
                 return Ok(());
             }
@@ -1607,11 +1629,15 @@ impl Router {
             .map_or(0, |pending| pending.datagrams.len());
         if !self.pending.contains_key(&pending_key) {
             if self.client_pending.get(peer) >= self.limits.pending_handshakes_per_client {
-                self.metrics.dropped("client_pending_handshake_limit", 1);
+                self.metrics
+                    .for_peer(peer)
+                    .dropped("client_pending_handshake_limit", 1);
                 return Ok(());
             }
             if self.pending.len() >= self.limits.pending_handshakes {
-                self.metrics.dropped("pending_handshake_limit", 1);
+                self.metrics
+                    .for_peer(peer)
+                    .dropped("pending_handshake_limit", 1);
                 return Ok(());
             }
         }
@@ -1620,7 +1646,9 @@ impl Router {
             .checked_add(packet.len())
             .is_none_or(|bytes| bytes > self.limits.pending_bytes)
         {
-            self.metrics.dropped("pending_bytes_limit", 1);
+            self.metrics
+                .for_peer(peer)
+                .dropped("pending_bytes_limit", 1);
             return Ok(());
         }
         let progress = self.buffer_initial(peer, packet, &pending_key, crypto_frames);
@@ -1632,19 +1660,23 @@ impl Router {
             }
             Err(reason) => {
                 self.remove_pending(&pending_key);
-                self.metrics.dropped(reason, buffered_count + 1);
+                self.metrics
+                    .for_peer(peer)
+                    .dropped(reason, buffered_count + 1);
                 return Ok(());
             }
         };
-        self.record_sni(sni.as_deref());
+        self.record_sni(peer, sni.as_deref());
         let route = self.route_for_sni(peer, sni)?;
         self.metrics
+            .for_peer(peer)
             .routing_latency
             .observe(self.pending[&pending_key].created.elapsed().as_secs_f64() * 1000.0);
         if let Backend::Host(host) = &route.backend {
             if self.lookups.len() >= self.limits.pending_handshakes {
                 self.remove_pending(&pending_key);
                 self.metrics
+                    .for_peer(peer)
                     .dropped("pending_handshake_limit", buffered_count + 1);
                 return Ok(());
             }
@@ -1696,12 +1728,15 @@ impl Router {
         let pending = self.remove_pending(&lookup.key).expect("matching lookup");
         if pending.created.elapsed() >= self.pending_timeout() {
             self.metrics
+                .for_peer(pending.client_addr)
                 .dropped("pending_timeout", pending.datagrams.len());
             return Ok(());
         }
-        let addr = lookup
-            .result
-            .inspect_err(|_| self.metrics.dropped("backend_dns", pending.datagrams.len()))?;
+        let addr = lookup.result.inspect_err(|_| {
+            self.metrics
+                .for_peer(pending.client_addr)
+                .dropped("backend_dns", pending.datagrams.len());
+        })?;
         let route = Route {
             backend: Backend::Udp { addr },
             ..lookup.route
@@ -1723,7 +1758,9 @@ impl Router {
             .iter()
             .find_map(|datagram| verify_client_datagram(datagram, &accepted).err())
         {
-            self.metrics.dropped(reason, pending.datagrams.len());
+            self.metrics
+                .for_peer(pending.client_addr)
+                .dropped(reason, pending.datagrams.len());
             return Ok(());
         }
         self.establish_and_flush(pending, route, backend_events)
@@ -1741,13 +1778,17 @@ impl Router {
         };
         let now = Instant::now();
         if conn.expired(now, self.idle_timeout) {
-            self.metrics.dropped("expired", 1);
+            self.metrics.for_peer(peer).dropped("expired", 1);
             return Ok(());
         }
         if let Err(reason) = verify_client_datagram(packet, &conn.hellos) {
-            self.metrics.dropped(reason, 1);
+            self.metrics.for_peer(peer).dropped(reason, 1);
             debug!("dropping datagram from {peer} for connection id={conn_id}: {reason}");
             return Ok(());
+        }
+        if Protocol::of(conn.client_addr) != Protocol::of(peer) {
+            self.metrics.for_peer(conn.client_addr).active_paths.dec();
+            self.metrics.for_peer(peer).active_paths.inc();
         }
         conn.client_addr = peer;
         conn.last_seen = now;
@@ -1773,6 +1814,7 @@ impl Router {
                 "rejecting QUIC CID registration for connection id={conn_id}: owned by id={owner}"
             );
             self.metrics
+                .for_peer(pending.client_addr)
                 .dropped("cid_collision", pending.datagrams.len());
             return false;
         }
@@ -1781,8 +1823,10 @@ impl Router {
             && retained.map_or(0, HashSet::len) >= self.limits.cids_per_path
             && self.lb_backend(dcid).is_none()
         {
-            self.metrics.cid_limit.inc();
-            self.metrics.dropped("cid_limit", pending.datagrams.len());
+            self.metrics.for_peer(pending.client_addr).cid_limit.inc();
+            self.metrics
+                .for_peer(pending.client_addr)
+                .dropped("cid_limit", pending.datagrams.len());
             return false;
         }
         if let Some(id) = existing_id {
@@ -1792,6 +1836,7 @@ impl Router {
                 || bytes + pending.hello.len() > MAX_HELLO_BYTES_PER_PATH
             {
                 self.metrics
+                    .for_peer(pending.client_addr)
                     .dropped("clienthello_limit", pending.datagrams.len());
                 return false;
             }
@@ -1799,11 +1844,14 @@ impl Router {
         if existing_id.is_none() {
             if self.client_paths.get(pending.client_addr) >= self.limits.paths_per_client {
                 self.metrics
+                    .for_peer(pending.client_addr)
                     .dropped("client_path_limit", pending.datagrams.len());
                 return false;
             }
             if self.connections.len() >= self.limits.paths {
-                self.metrics.dropped("path_limit", pending.datagrams.len());
+                self.metrics
+                    .for_peer(pending.client_addr)
+                    .dropped("path_limit", pending.datagrams.len());
                 return false;
             }
         }
@@ -1819,7 +1867,9 @@ impl Router {
         let now = Instant::now();
         let conn = self.connections.get_mut(&id).expect("indexed path");
         if conn.expired(now, self.idle_timeout) {
-            self.metrics.dropped("expired", pending.datagrams.len());
+            self.metrics
+                .for_peer(pending.client_addr)
+                .dropped("expired", pending.datagrams.len());
             return Ok(());
         }
         if let Some(timeout) = timeout {
@@ -1849,6 +1899,7 @@ impl Router {
     ) -> Result<()> {
         let Backend::Udp { addr } = route.backend else {
             self.metrics
+                .for_peer(pending.client_addr)
                 .dropped("null_backend", pending.datagrams.len());
             debug!(
                 "dropping QUIC connection from {} with SNI {:?}: null backend",
@@ -1892,6 +1943,7 @@ impl Router {
             .local_addr()
             .map_or_else(|e| format!("<unknown: {e}>"), |addr| addr.to_string());
         let backend_task = spawn_backend_reader(
+            Protocol::of(pending.client_addr),
             conn_id,
             backend_socket.clone(),
             backend_events.clone(),
@@ -1920,8 +1972,11 @@ impl Router {
             },
         );
         self.client_paths.add(pending.client_addr);
-        self.metrics.paths.inc();
-        self.metrics.active_paths.inc();
+        self.metrics.for_peer(pending.client_addr).paths.inc();
+        self.metrics
+            .for_peer(pending.client_addr)
+            .active_paths
+            .inc();
         self.add_initial_route(conn_id, initial_dcid);
         if lb_path {
             self.lb_paths.insert(path_key, conn_id);
@@ -1967,7 +2022,7 @@ impl Router {
                 return;
             }
             if !conn.cids.contains(&cid) && conn.cids.len() >= self.limits.cids_per_path {
-                self.metrics.cid_limit.inc();
+                self.metrics.for_peer(conn.client_addr).cid_limit.inc();
                 return;
             }
             if !self.cid_routes.insert(cid.clone(), conn_id) {
@@ -1988,7 +2043,7 @@ impl Router {
         for conn_id in expired {
             if let Some(conn) = self.connections.remove(&conn_id) {
                 self.client_paths.remove(conn.client_addr);
-                self.metrics.active_paths.dec();
+                self.metrics.for_peer(conn.client_addr).active_paths.dec();
                 debug!(
                     "forgetting QUIC connection id={conn_id} sni={:?} age_ms={} idle_ms={}",
                     conn.sni,
@@ -2025,6 +2080,10 @@ impl Router {
                 self.pending_bytes -= pending.buffered_bytes;
                 self.client_pending.remove(pending.client_addr);
                 self.metrics
+                    .for_peer(pending.client_addr)
+                    .remove_pending(pending.buffered_bytes);
+                self.metrics
+                    .for_peer(pending.client_addr)
                     .dropped("pending_timeout", pending.datagrams.len());
                 debug!(
                     "dropping pending QUIC Initial state from {} after {} ms",
@@ -2034,12 +2093,6 @@ impl Router {
             }
             keep
         });
-        self.metrics
-            .pending
-            .set(i64::try_from(self.pending.len()).unwrap_or(i64::MAX));
-        self.metrics
-            .pending_bytes
-            .set(i64::try_from(self.pending_bytes).unwrap_or(i64::MAX));
     }
 }
 
@@ -2059,6 +2112,7 @@ async fn connect_backend_socket(addr: SocketAddr) -> Result<UdpSocket> {
 }
 
 fn spawn_backend_reader(
+    protocol: Protocol,
     conn_id: usize,
     socket: Arc<UdpSocket>,
     backend_events: tokio::sync::mpsc::Sender<BackendDatagram>,
@@ -2078,7 +2132,11 @@ fn spawn_backend_reader(
             match socket.try_recv(packet.buffer_mut()) {
                 Ok(len) => {
                     packet.set_len(len);
-                    permit.send(BackendDatagram { conn_id, packet });
+                    permit.send(BackendDatagram {
+                        protocol,
+                        conn_id,
+                        packet,
+                    });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
                 Err(e) => {
@@ -2163,8 +2221,8 @@ fn bind_std_udp_socket(addr: SocketAddr, dual_stack: bool) -> Result<std::net::U
     } else {
         Domain::IPV6
     };
-    let socket =
-        Socket::new(domain, Type::DGRAM, Some(Protocol::UDP)).context("creating UDP socket")?;
+    let socket = Socket::new(domain, Type::DGRAM, Some(socket2::Protocol::UDP))
+        .context("creating UDP socket")?;
     if addr.is_ipv6() {
         socket
             .set_only_v6(!dual_stack)
@@ -2306,6 +2364,7 @@ mod tests {
         assert_eq!(
             router
                 .metrics
+                .ipv4
                 .drops
                 .with_label_values(&["pending_handshake_limit"])
                 .get(),
@@ -2325,12 +2384,13 @@ mod tests {
         assert_eq!(router.pending[&key].last_seen, last_seen);
         assert_eq!(router.pending_bytes, first.len());
         assert_eq!(
-            router.metrics.pending_bytes.get(),
+            router.metrics.ipv4.pending_bytes.get(),
             i64::try_from(first.len()).unwrap_or(i64::MAX)
         );
         assert_eq!(
             router
                 .metrics
+                .ipv4
                 .drops
                 .with_label_values(&["pending_bytes_limit"])
                 .get(),
@@ -2341,14 +2401,14 @@ mod tests {
         router.handle_datagram(peer, &suffix, &tx).await?;
         assert!(router.pending.is_empty());
         assert_eq!(router.pending_bytes, 0);
-        assert_eq!(router.metrics.pending_bytes.get(), 0);
+        assert_eq!(router.metrics.ipv4.pending_bytes.get(), 0);
         router.handle_datagram(other, &second, &tx).await?;
         router.pending.values_mut().next().unwrap().created =
             Instant::now().checked_sub(Duration::from_secs(61)).unwrap();
         router.cleanup();
         assert!(router.pending.is_empty());
         assert_eq!(router.pending_bytes, 0);
-        assert_eq!(router.metrics.pending_bytes.get(), 0);
+        assert_eq!(router.metrics.ipv4.pending_bytes.get(), 0);
         router.handle_datagram(peer, &first, &tx).await?;
         assert_eq!(router.pending.len(), 1);
         Ok(())
@@ -2396,6 +2456,7 @@ mod tests {
         assert_eq!(
             router
                 .metrics
+                .ipv4
                 .drops
                 .with_label_values(&["crypto_fragment_limit"])
                 .get(),
@@ -2406,8 +2467,8 @@ mod tests {
         router.handle_datagram(peer, &packet, &tx).await?;
         assert!(router.pending.is_empty());
         assert_eq!(router.pending_bytes, 0);
-        assert_eq!(router.metrics.pending.get(), 0);
-        assert_eq!(router.metrics.pending_bytes.get(), 0);
+        assert_eq!(router.metrics.ipv4.pending.get(), 0);
+        assert_eq!(router.metrics.ipv4.pending_bytes.get(), 0);
         Ok(())
     }
 
@@ -2432,6 +2493,7 @@ mod tests {
         assert_eq!(
             router
                 .metrics
+                .ipv4
                 .drops
                 .with_label_values(&["path_limit"])
                 .get(),
@@ -2521,7 +2583,7 @@ mod tests {
         router.handle_datagram(other, &packet, &tx).await?;
         assert_eq!(router.connections.len(), 3);
         for reason in ["client_path_limit", "client_pending_handshake_limit"] {
-            let drops = router.metrics.drops.with_label_values(&[reason]).get();
+            let drops = router.metrics.ipv4.drops.with_label_values(&[reason]).get();
             assert_eq!(drops, 2, "{reason}");
         }
         for conn in router.connections.values() {
@@ -2552,13 +2614,14 @@ mod tests {
             assert!(router.cid_routes.get(&n.to_be_bytes()).is_none());
         }
         assert_eq!(router.connections[&0].cids.len(), 1);
-        assert_eq!(router.metrics.cid_limit.get(), 0);
+        assert_eq!(router.metrics.ipv4.cid_limit.get(), 0);
         let mut sockets = ProxySockets::new("127.0.0.1:0".parse()?)?;
         for scid in [b"server01", b"server02", b"server01"] {
             let reply = long_packet_with_cids(b"", scid);
             router.handle_backend_datagram(
                 &mut sockets,
                 BackendDatagram {
+                    protocol: Protocol::Ipv4,
                     conn_id: 0,
                     packet: router.packet_pool.copy_packet(&reply),
                 },
@@ -2570,7 +2633,7 @@ mod tests {
         assert_eq!(router.cid_routes.get(b"server01"), Some(&0));
         assert!(router.cid_routes.get(b"server02").is_none());
         assert!(router.cid_routes.get(b"client01").is_none());
-        assert_eq!(router.metrics.cid_limit.get(), 1);
+        assert_eq!(router.metrics.ipv4.cid_limit.get(), 1);
         router.connections[&0].backend_task.abort();
         Ok(())
     }
@@ -2614,7 +2677,7 @@ mod tests {
         assert_eq!(router.connections[&0].last_seen, last_seen);
         assert!(!router.initial_routes.contains_key(b"initial3".as_slice()));
         assert!(router.cid_routes.get(b"client02").is_none());
-        assert_eq!(router.metrics.cid_limit.get(), 2);
+        assert_eq!(router.metrics.ipv4.cid_limit.get(), 2);
         let packet = routable_packet(&codec, 123, 1);
         router.handle_datagram(peer, &packet, &tx).await?;
         assert_eq!(receive_backend_packet(&backend).await?, packet);
@@ -2625,6 +2688,7 @@ mod tests {
         assert_eq!(
             router
                 .metrics
+                .ipv4
                 .drops
                 .with_label_values(&["path_limit"])
                 .get(),
@@ -2661,18 +2725,29 @@ mod tests {
         )
         .await?;
         let mut router = Router::new(Arc::new(config), Duration::from_secs(60));
+        let peer = "127.0.0.1:1234".parse()?;
         for n in 0..1024 + 100 {
-            router.record_sni(Some(&format!("{n}.example")));
+            router.record_sni(peer, Some(&format!("{n}.example")));
         }
-        router.record_sni(Some("0.example"));
-        router.record_sni(Some(&"x".repeat(256)));
-        router.record_sni(None);
+        router.record_sni(peer, Some("0.example"));
+        router.record_sni(peer, Some(&"x".repeat(256)));
+        router.record_sni(peer, None);
         assert_eq!(
-            router.metrics.sni.with_label_values(&["<other>"]).get(),
+            router
+                .metrics
+                .ipv4
+                .sni
+                .with_label_values(&["<other>"])
+                .get(),
             101
         );
         assert_eq!(
-            router.metrics.sni.with_label_values(&["0.example"]).get(),
+            router
+                .metrics
+                .ipv4
+                .sni
+                .with_label_values(&["0.example"])
+                .get(),
             2
         );
         let families = router.metrics.registry.gather();
@@ -2711,26 +2786,27 @@ mod tests {
             &crypto_frame(split as u64, &hello[split..]),
         );
         router.handle_datagram(peer, &first, &tx).await?;
-        assert_eq!(router.metrics.pending.get(), 1);
-        assert_eq!(router.metrics.paths.get(), 0);
+        assert_eq!(router.metrics.ipv4.pending.get(), 1);
+        assert_eq!(router.metrics.ipv4.paths.get(), 0);
         router.handle_datagram(peer, &second, &tx).await?;
         assert_eq!(receive_backend_packet(&backend).await?, first);
         assert_eq!(receive_backend_packet(&backend).await?, second);
-        assert_eq!(router.metrics.pending.get(), 0);
-        assert_eq!(router.metrics.paths.get(), 1);
-        assert_eq!(router.metrics.active_paths.get(), 1);
+        assert_eq!(router.metrics.ipv4.pending.get(), 0);
+        assert_eq!(router.metrics.ipv4.paths.get(), 1);
+        assert_eq!(router.metrics.ipv4.active_paths.get(), 1);
         assert_eq!(
             router
                 .metrics
+                .ipv4
                 .sni
                 .with_label_values(&["good.example"])
                 .get(),
             1
         );
-        assert_eq!(router.metrics.routing_latency.get_sample_count(), 1);
-        assert_eq!(router.metrics.client.datagrams.get(), 2);
+        assert_eq!(router.metrics.ipv4.routing_latency.get_sample_count(), 1);
+        assert_eq!(router.metrics.ipv4.client.datagrams.get(), 2);
         assert_eq!(
-            router.metrics.client.bytes.get(),
+            router.metrics.ipv4.client.bytes.get(),
             (first.len() + second.len()) as u64
         );
 
@@ -2741,21 +2817,32 @@ mod tests {
         );
         router.handle_datagram(peer, &denied, &tx).await?;
         assert_eq!(
-            router.metrics.sni.with_label_values(&["<unknown>"]).get(),
+            router
+                .metrics
+                .ipv4
+                .sni
+                .with_label_values(&["<unknown>"])
+                .get(),
             1
         );
         assert_eq!(
             router
                 .metrics
+                .ipv4
                 .drops
                 .with_label_values(&["null_backend"])
                 .get(),
             1
         );
-        assert_eq!(router.metrics.paths.get(), 1);
+        assert_eq!(router.metrics.ipv4.paths.get(), 1);
         router.handle_datagram(peer, &[], &tx).await?;
         assert_eq!(
-            router.metrics.drops.with_label_values(&["malformed"]).get(),
+            router
+                .metrics
+                .ipv4
+                .drops
+                .with_label_values(&["malformed"])
+                .get(),
             1
         );
 
@@ -2764,15 +2851,17 @@ mod tests {
         router.handle_backend_datagram(
             &mut sockets,
             BackendDatagram {
+                protocol: Protocol::Ipv4,
                 conn_id: 0,
                 packet: malformed,
             },
         )?;
-        assert_eq!(router.metrics.backend.datagrams.get(), 1);
-        assert_eq!(router.metrics.backend.bytes.get(), 1);
+        assert_eq!(router.metrics.ipv4.backend.datagrams.get(), 1);
+        assert_eq!(router.metrics.ipv4.backend.bytes.get(), 1);
         assert_eq!(
             router
                 .metrics
+                .ipv4
                 .drops
                 .with_label_values(&["malformed_backend"])
                 .get(),
@@ -2782,19 +2871,20 @@ mod tests {
         router.connections.get_mut(&0).unwrap().last_seen =
             Instant::now().checked_sub(Duration::from_secs(61)).unwrap();
         router.cleanup();
-        assert_eq!(router.metrics.active_paths.get(), 0);
-        assert_eq!(router.metrics.paths.get(), 1);
+        assert_eq!(router.metrics.ipv4.active_paths.get(), 0);
+        assert_eq!(router.metrics.ipv4.paths.get(), 1);
         let incomplete =
             protected_initial_packet(b"initial3", b"", &crypto_frame(0, &hello[..split]));
         router.handle_datagram(peer, &incomplete, &tx).await?;
-        assert_eq!(router.metrics.pending.get(), 1);
+        assert_eq!(router.metrics.ipv4.pending.get(), 1);
         router.pending.values_mut().next().unwrap().created =
             Instant::now().checked_sub(Duration::from_secs(61)).unwrap();
         router.cleanup();
-        assert_eq!(router.metrics.pending.get(), 0);
+        assert_eq!(router.metrics.ipv4.pending.get(), 0);
         assert_eq!(
             router
                 .metrics
+                .ipv4
                 .drops
                 .with_label_values(&["pending_timeout"])
                 .get(),
@@ -2832,7 +2922,13 @@ mod tests {
         for id in 0..64 {
             let socket = Arc::new(connect_backend_socket(backend.local_addr()?).await?);
             addresses.push(socket.local_addr()?);
-            tasks.push(spawn_backend_reader(id, socket, tx.clone(), pool.clone()));
+            tasks.push(spawn_backend_reader(
+                Protocol::Ipv4,
+                id,
+                socket,
+                tx.clone(),
+                pool.clone(),
+            ));
         }
         tokio::task::yield_now().await;
         assert_eq!(
@@ -2865,7 +2961,7 @@ mod tests {
         let socket = Arc::new(connect_backend_socket(backend.local_addr()?).await?);
         let pool = Arc::new(PacketPool::default());
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-        let task = spawn_backend_reader(7, socket.clone(), tx, pool.clone());
+        let task = spawn_backend_reader(Protocol::Ipv4, 7, socket.clone(), tx, pool.clone());
         let payload = vec![0xab; 60_000];
         backend.send_to(&payload, socket.local_addr()?).await?;
         let datagram = tokio::time::timeout(Duration::from_secs(2), rx.recv())
@@ -3368,7 +3464,7 @@ mod tests {
         ] {
             router.handle_datagram(peer, &packet, &tx).await?;
             assert_backend_empty(&backend);
-            let drops = router.metrics.drops.with_label_values(&[reason]).get();
+            let drops = router.metrics.ipv4.drops.with_label_values(&[reason]).get();
             assert_eq!(drops, count, "{reason}");
         }
         assert_eq!(router.connections.len(), 1);
@@ -3392,7 +3488,7 @@ mod tests {
             .await?;
         assert_backend_empty(&backend);
         assert!(router.connections.is_empty() && router.pending.is_empty());
-        let drops = &router.metrics.drops;
+        let drops = &router.metrics.ipv4.drops;
         assert_eq!(drops.with_label_values(&["undersized_initial"]).get(), 1);
         router
             .handle_initial(peer, &datagram, initial(), &tx)
@@ -3418,7 +3514,7 @@ mod tests {
         assert_backend_empty(&backend);
         assert!(router.connections.is_empty());
         assert!(router.pending.is_empty());
-        let drops = &router.metrics.drops;
+        let drops = &router.metrics.ipv4.drops;
         assert_eq!(drops.with_label_values(&["clienthello_mismatch"]).get(), 2);
         Ok(())
     }
@@ -3446,7 +3542,11 @@ mod tests {
             retry.extend_from_slice(b"token-and-tag-placeholder");
             let packet = router.packet_pool.copy_packet(&retry);
             let mut sockets = ProxySockets::new("127.0.0.1:0".parse()?)?;
-            let datagram = BackendDatagram { conn_id: 0, packet };
+            let datagram = BackendDatagram {
+                protocol: Protocol::Ipv4,
+                conn_id: 0,
+                packet,
+            };
             router.handle_backend_datagram(&mut sockets, datagram)?;
 
             let a = protected_initial_packet(&retry_cid, b"", &crypto_frame(0, &www[..30]));
@@ -3576,6 +3676,7 @@ mod tests {
             assert_eq!(
                 router
                     .metrics
+                    .ipv4
                     .drops
                     .with_label_values(&["cid_collision"])
                     .get(),
@@ -3609,6 +3710,7 @@ mod tests {
             router.handle_backend_datagram(
                 &mut sockets,
                 BackendDatagram {
+                    protocol: Protocol::Ipv4,
                     conn_id: 1,
                     packet: router.packet_pool.copy_packet(&reply),
                 },
@@ -3673,6 +3775,7 @@ mod tests {
             router.handle_backend_datagram(
                 &mut sockets,
                 BackendDatagram {
+                    protocol: Protocol::Ipv4,
                     conn_id: 0,
                     packet: router.packet_pool.copy_packet(&retry),
                 },
@@ -3686,7 +3789,12 @@ mod tests {
             assert!(router.cid_routes.get(b"client01").is_none());
             assert!(router.cid_routes.get(b"retrycid").is_none());
             assert_eq!(
-                router.metrics.drops.with_label_values(&["expired"]).get(),
+                router
+                    .metrics
+                    .ipv4
+                    .drops
+                    .with_label_values(&["expired"])
+                    .get(),
                 2
             );
 
@@ -3695,7 +3803,7 @@ mod tests {
             assert!(router.connections.is_empty());
             assert!(router.client_routes.is_empty());
             assert!(router.initial_routes.is_empty());
-            assert_eq!(router.metrics.active_paths.get(), 0);
+            assert_eq!(router.metrics.ipv4.active_paths.get(), 0);
         }
         Ok(())
     }
@@ -3712,6 +3820,7 @@ mod tests {
         router.handle_backend_datagram(
             &mut sockets,
             BackendDatagram {
+                protocol: Protocol::Ipv4,
                 conn_id: 0,
                 packet: router.packet_pool.copy_packet(&retry),
             },
@@ -3992,6 +4101,7 @@ default: <
         router.handle_backend_datagram(
             &mut sockets,
             BackendDatagram {
+                protocol: Protocol::Ipv4,
                 conn_id,
                 packet: router.packet_pool.copy_packet(&packet),
             },
@@ -4050,6 +4160,7 @@ default: <
         router.handle_backend_datagram(
             &mut sockets,
             BackendDatagram {
+                protocol: Protocol::Ipv4,
                 conn_id,
                 packet: router.packet_pool.copy_packet(&packet),
             },
@@ -4405,9 +4516,16 @@ default: <
             }
             assert_eq!(router.connections[&0].deadline, deadline);
             assert_eq!(router.lb_paths.len(), 1);
-            assert_eq!(router.metrics.paths.get(), 1);
-            assert_eq!(router.metrics.active_paths.get(), 1);
-            assert_eq!(router.metrics.routing_latency.get_sample_count(), 2);
+            assert_eq!(router.metrics.for_peer(peer).paths.get(), 1);
+            assert_eq!(router.metrics.for_peer(peer).active_paths.get(), 1);
+            assert_eq!(
+                router
+                    .metrics
+                    .for_peer(peer)
+                    .routing_latency
+                    .get_sample_count(),
+                2
+            );
             for conn in router.connections.values() {
                 conn.backend_task.abort();
             }

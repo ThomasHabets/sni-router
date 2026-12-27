@@ -38,15 +38,17 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::{LazyLock, Mutex};
 
-use prometheus::Histogram;
+use prometheus::HistogramVec;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
 mod config_loader;
+mod downstream;
 mod metrics_push;
 mod privs;
 mod resolver;
 mod sni_labels;
+use downstream::Protocol;
 mod sni_match;
 mod version;
 
@@ -79,8 +81,12 @@ const MISSING_SNI: &str = "<missing>";
 
 static REGISTRY: LazyLock<prometheus::Registry> = LazyLock::new(prometheus::Registry::new);
 
-static ACCEPTS: LazyLock<prometheus::IntCounter> = LazyLock::new(|| {
-    let metric = prometheus::IntCounter::new("tcp_accept", "Total TCP connects").unwrap();
+static ACCEPTS: LazyLock<prometheus::IntCounterVec> = LazyLock::new(|| {
+    let metric = prometheus::IntCounterVec::new(
+        prometheus::Opts::new("tcp_accept", "Total TCP connects"),
+        &["downstream_protocol"],
+    )
+    .unwrap();
     REGISTRY.register(Box::new(metric.clone())).unwrap();
     metric
 });
@@ -88,7 +94,7 @@ static ACCEPTS: LazyLock<prometheus::IntCounter> = LazyLock::new(|| {
 static BLOCKED: LazyLock<prometheus::IntCounterVec> = LazyLock::new(|| {
     let metric = prometheus::IntCounterVec::new(
         prometheus::Opts::new("blocked_total", "Routing or client authentication denials"),
-        &["regex", "reason"],
+        &["regex", "reason", "downstream_protocol"],
     )
     .unwrap();
     REGISTRY.register(Box::new(metric.clone())).unwrap();
@@ -98,7 +104,7 @@ static BLOCKED: LazyLock<prometheus::IntCounterVec> = LazyLock::new(|| {
 static SNI: LazyLock<prometheus::IntCounterVec> = LazyLock::new(|| {
     let metric = prometheus::IntCounterVec::new(
         prometheus::Opts::new("sni", "Clienthellos with SNI"),
-        &["sni"],
+        &["sni", "downstream_protocol"],
     )
     .unwrap();
     REGISTRY.register(Box::new(metric.clone())).unwrap();
@@ -120,7 +126,7 @@ static FRONTEND_OUTCOMES: LazyLock<prometheus::IntCounterVec> = LazyLock::new(||
             "frontend_handshake_outcomes_total",
             "Frontend TLS handshake attempts by rule and outcome",
         ),
-        &["regex", "error"],
+        &["regex", "error", "downstream_protocol"],
     )
     .unwrap();
     REGISTRY.register(Box::new(metric.clone())).unwrap();
@@ -130,18 +136,26 @@ static FRONTEND_OUTCOMES: LazyLock<prometheus::IntCounterVec> = LazyLock::new(||
 static FRONTEND_HANDSHAKES: LazyLock<prometheus::IntCounterVec> = LazyLock::new(|| {
     let metric = prometheus::IntCounterVec::new(
         prometheus::Opts::new("frontend_handshakes", "Frontend TLS handshakes performed."),
-        &["sni", "version", "handshake_kind", "cipher", "key_exchange"],
+        &[
+            "sni",
+            "version",
+            "handshake_kind",
+            "cipher",
+            "key_exchange",
+            "downstream_protocol",
+        ],
     )
     .unwrap();
     REGISTRY.register(Box::new(metric.clone())).unwrap();
     metric
 });
 
-static HANDSHAKE_LATENCY: LazyLock<prometheus::Histogram> = LazyLock::new(|| {
+static HANDSHAKE_LATENCY: LazyLock<HistogramVec> = LazyLock::new(|| {
     use prometheus::HistogramOpts;
-    let metric = Histogram::with_opts(
+    let metric = HistogramVec::new(
         HistogramOpts::new("handshake_latency_ms", "Handshake latency")
             .buckets(prometheus::exponential_buckets(1.0, 2.0f64.sqrt(), 40).unwrap()),
+        &["downstream_protocol"],
     )
     .unwrap();
     REGISTRY.register(Box::new(metric.clone())).unwrap();
@@ -1012,6 +1026,7 @@ struct Config {
 ///
 /// The rule deadline includes time already spent connecting to the backend.
 struct RoutedConnection {
+    protocol: Protocol,
     pattern: Arc<str>,
     sni: Option<String>,
     backend: ConnectedBackend,
@@ -1096,7 +1111,7 @@ fn process_buffered_tls_records(
     Ok(())
 }
 
-fn record_frontend_handshake(tls: &rustls::ServerConnection) {
+fn record_frontend_handshake(tls: &rustls::ServerConnection, protocol: Protocol) {
     let hs_sni = tls.server_name().map_or(MISSING_SNI, |name| {
         bounded_label(&HANDSHAKE_SNI_LABELS, name)
     });
@@ -1119,7 +1134,14 @@ fn record_frontend_handshake(tls: &rustls::ServerConnection) {
         },
     );
     FRONTEND_HANDSHAKES
-        .with_label_values(&[hs_sni, &hs_version, &hs_kind, &hs_cipher, &hs_key_exchange])
+        .with_label_values(&[
+            hs_sni,
+            &hs_version,
+            &hs_kind,
+            &hs_cipher,
+            &hs_key_exchange,
+            protocol.label(),
+        ])
         .inc();
     debug!(
         "Handshake done using version {hs_version}, handshake kind {hs_kind}, cipher {hs_cipher}, kx {hs_key_exchange_full}"
@@ -1184,16 +1206,26 @@ fn handshake_error(err: &anyhow::Error) -> String {
     "InternalError".into()
 }
 
+#[derive(Clone, Copy)]
+struct RouteLabels<'a> {
+    pattern: &'a str,
+    protocol: Protocol,
+}
+
 // Outer handshake and lifetime deadlines can drop the future at any await.
 struct HandshakeOutcome<'a> {
-    pattern: &'a str,
+    labels: RouteLabels<'a>,
     error: std::borrow::Cow<'static, str>,
 }
 
 impl Drop for HandshakeOutcome<'_> {
     fn drop(&mut self) {
         FRONTEND_OUTCOMES
-            .with_label_values(&[self.pattern, self.error.as_ref()])
+            .with_label_values(&[
+                self.labels.pattern,
+                self.error.as_ref(),
+                self.labels.protocol.label(),
+            ])
             .inc();
     }
 }
@@ -1220,6 +1252,7 @@ async fn frontend_handshake(
     stream: &mut tokio::net::TcpStream,
     mut bytes: Vec<u8>,
     cfg: Arc<rustls::ServerConfig>,
+    protocol: Protocol,
 ) -> Result<(rustls::ServerConnection, Vec<u8>)> {
     debug!("Handshaking…");
     let handshake_start = std::time::Instant::now();
@@ -1262,9 +1295,11 @@ async fn frontend_handshake(
         flush_frontend_tls(stream, &mut tls).await?;
         let still_handshaking = tls.is_handshaking();
         if !still_handshaking {
-            HANDSHAKE_LATENCY.observe(handshake_start.elapsed().as_secs_f64() * 1000.0);
+            HANDSHAKE_LATENCY
+                .with_label_values(&[protocol.label()])
+                .observe(handshake_start.elapsed().as_secs_f64() * 1000.0);
 
-            record_frontend_handshake(&tls);
+            record_frontend_handshake(&tls, protocol);
             return Ok((tls, plaintext));
         }
     }
@@ -1275,13 +1310,13 @@ async fn tls_handshake(
     mut stream: tokio::net::TcpStream,
     bytes: Vec<u8>,
     cfg: Arc<rustls::ServerConfig>,
-    pattern: &str,
+    labels: RouteLabels<'_>,
 ) -> Result<(tokio::net::TcpStream, Vec<u8>)> {
     let mut outcome = HandshakeOutcome {
-        pattern,
+        labels,
         error: "Cancelled".into(),
     };
-    let result = frontend_handshake(&mut stream, bytes, cfg).await;
+    let result = frontend_handshake(&mut stream, bytes, cfg, labels.protocol).await;
     outcome.error = match &result {
         Ok(_) => "OK".into(),
         Err(err) => handshake_error(err).into(),
@@ -1417,7 +1452,7 @@ async fn connect_for_proxy(
 async fn handle_connected_backend(
     id: usize,
     backend: ConnectedBackend,
-    pattern: &str,
+    labels: RouteLabels<'_>,
     handshake_deadline: Option<tokio::time::Instant>,
 ) -> Result<()> {
     match backend {
@@ -1437,7 +1472,7 @@ async fn handle_connected_backend(
                 bytes,
                 conn,
                 proxy_header,
-                frontend_tls.map(|tls| (tls, pattern)),
+                frontend_tls.map(|tls| (tls, labels)),
                 handshake_deadline,
             )
             .await
@@ -1455,11 +1490,11 @@ async fn handle_connected_proxy(
     bytes: Vec<u8>,
     mut conn: tokio::net::TcpStream,
     proxy_header: bool,
-    tls: Option<(Arc<rustls::ServerConfig>, &str)>,
+    tls: Option<(Arc<rustls::ServerConfig>, RouteLabels<'_>)>,
     handshake_deadline: Option<tokio::time::Instant>,
 ) -> Result<()> {
-    let (mut stream, bytes) = if let Some((tls, pattern)) = tls {
-        let handshake = tls_handshake(stream, bytes, tls, pattern);
+    let (mut stream, bytes) = if let Some((tls, labels)) = tls {
+        let handshake = tls_handshake(stream, bytes, tls, labels);
         match handshake_deadline {
             Some(deadline) => tokio::time::timeout_at(deadline, handshake)
                 .await
@@ -1530,7 +1565,7 @@ fn connect_or_handoff_backend<'a>(
     stream: tokio::net::TcpStream,
     bytes: Vec<u8>,
     backend: &'a Backend,
-    pattern: &'a str,
+    labels: RouteLabels<'a>,
 ) -> Pin<Box<dyn std::future::Future<Output = Result<ConnectedBackend>> + Send + 'a>> {
     Box::pin(async move {
         match backend {
@@ -1557,7 +1592,7 @@ fn connect_or_handoff_backend<'a>(
                 {
                     info!("Primary backend ({}) connect failure: {e}", path.display());
                     if let Some(s) = sorry {
-                        return connect_or_handoff_backend(id, stream, bytes, s, pattern).await;
+                        return connect_or_handoff_backend(id, stream, bytes, s, labels).await;
                     }
                     return Err(e);
                 }
@@ -1578,7 +1613,7 @@ fn connect_or_handoff_backend<'a>(
                     );
                 }
                 let (stream, bytes) = if let Some(tls) = frontend_tls {
-                    tls_handshake(stream, bytes, tls.clone(), pattern).await?
+                    tls_handshake(stream, bytes, tls.clone(), labels).await?
                 } else {
                     (stream, bytes)
                 };
@@ -1599,7 +1634,7 @@ fn connect_or_handoff_backend<'a>(
                         return match sorry {
                             None => Err(e),
                             Some(s) => {
-                                connect_or_handoff_backend(id, stream, bytes, s, pattern).await
+                                connect_or_handoff_backend(id, stream, bytes, s, labels).await
                             }
                         };
                     }
@@ -1630,13 +1665,15 @@ impl std::fmt::Display for ClientCertRejected {
     }
 }
 
-fn record_client_rejection(err: &anyhow::Error, pattern: &str) {
+fn record_client_rejection(err: &anyhow::Error, labels: RouteLabels<'_>) {
     if let Some(rejection) = err.downcast_ref::<ClientCertRejected>() {
         let reason = match rejection {
             ClientCertRejected::Missing => "mtls_missing",
             ClientCertRejected::Invalid => "mtls_invalid",
         };
-        BLOCKED.with_label_values(&[pattern, reason]).inc();
+        BLOCKED
+            .with_label_values(&[labels.pattern, reason, labels.protocol.label()])
+            .inc();
     }
 }
 
@@ -1646,12 +1683,17 @@ async fn connect_rule(
     stream: tokio::net::TcpStream,
     bytes: Vec<u8>,
     rule: &Rule,
+    protocol: Protocol,
     sni: Option<String>,
 ) -> Result<RoutedConnection> {
     let deadline = rule
         .timeout
         .map(|timeout| tokio::time::Instant::now() + timeout);
-    let fut = connect_or_handoff_backend(id, stream, bytes, &rule.backend, &rule.pattern);
+    let labels = RouteLabels {
+        pattern: &rule.pattern,
+        protocol,
+    };
+    let fut = connect_or_handoff_backend(id, stream, bytes, &rule.backend, labels);
     let backend = if let Some(deadline) = deadline {
         tokio::time::timeout_at(deadline, fut)
             .await
@@ -1659,8 +1701,9 @@ async fn connect_rule(
     } else {
         fut.await
     }
-    .inspect_err(|err| record_client_rejection(err, &rule.pattern))?;
+    .inspect_err(|err| record_client_rejection(err, labels))?;
     Ok(RoutedConnection {
+        protocol,
         pattern: rule.pattern.clone(),
         sni,
         backend,
@@ -1687,7 +1730,9 @@ async fn route_and_connect(
     initial_bytes: Vec<u8>,
     config: &Config,
 ) -> Result<RoutedConnection> {
-    let peer = match stream.peer_addr()?.ip() {
+    let addr = stream.peer_addr()?;
+    let protocol = Protocol::of(addr);
+    let peer = match addr.ip() {
         std::net::IpAddr::V4(v4) => v4.to_ipv6_mapped(),
         std::net::IpAddr::V6(v6) => v6,
     };
@@ -1712,19 +1757,25 @@ async fn route_and_connect(
                         protos::AclAction::Continue => continue,
                         protos::AclAction::Drop => {
                             BLOCKED
-                                .with_label_values(&[rule.pattern.as_ref(), "acl"])
+                                .with_label_values(&[
+                                    rule.pattern.as_ref(),
+                                    "acl",
+                                    protocol.label(),
+                                ])
                                 .inc();
                             return Err(anyhow!("rejected by ACL to {sni:?} (rule {})", rule.re));
                         }
                         protos::AclAction::Accept => {}
                     }
-                    SNI.with_label_values(&[bounded_label(&SNI_LABELS, &sni)])
+                    SNI.with_label_values(&[bounded_label(&SNI_LABELS, &sni), protocol.label()])
                         .inc();
-                    return connect_rule(id, stream, bytes, rule, Some(sni)).await;
+                    return connect_rule(id, stream, bytes, rule, protocol, Some(sni)).await;
                 }
-                SNI.with_label_values(&[UNKNOWN_SNI]).inc();
+                SNI.with_label_values(&[UNKNOWN_SNI, protocol.label()])
+                    .inc();
             } else {
-                SNI.with_label_values(&[MISSING_SNI]).inc();
+                SNI.with_label_values(&[MISSING_SNI, protocol.label()])
+                    .inc();
                 warn!("id={id} Failed to extract SNI");
             }
         }
@@ -1737,12 +1788,12 @@ async fn route_and_connect(
         protos::AclAction::Unspecified => bail!("unspecified default ACL action"),
         protos::AclAction::Drop | protos::AclAction::Continue => {
             BLOCKED
-                .with_label_values(&[config.default.pattern.as_ref(), "acl"])
+                .with_label_values(&[config.default.pattern.as_ref(), "acl", protocol.label()])
                 .inc();
             bail!("rejected by default ACL");
         }
     }
-    connect_rule(id, stream, bytes, &config.default, None).await
+    connect_rule(id, stream, bytes, &config.default, protocol, None).await
 }
 
 /// Handle connection.
@@ -1768,7 +1819,11 @@ async fn handle_conn(
         fut.await?
     };
 
-    let fut = handle_connected_backend(id, routed.backend, &routed.pattern, handshake_deadline);
+    let labels = RouteLabels {
+        pattern: &routed.pattern,
+        protocol: routed.protocol,
+    };
+    let fut = handle_connected_backend(id, routed.backend, labels, handshake_deadline);
     if let Some(deadline) = routed.deadline {
         let to = tokio::time::sleep_until(deadline);
         tokio::select! {
@@ -1779,14 +1834,14 @@ async fn handle_conn(
         }
     } else {
         fut.await
-    }.inspect_err(|err| record_client_rejection(err, &routed.pattern))
+    }.inspect_err(|err| record_client_rejection(err, labels))
 }
 
 /// An accepted connection. If it came from a TCP listener we expect the initial
 /// bytes to be empty.
 struct AcceptedConnection {
     stream: tokio::net::TcpStream,
-    peer: String,
+    peer: std::net::SocketAddr,
     initial_bytes: Vec<u8>,
 }
 
@@ -1802,7 +1857,7 @@ impl IngressListener {
                 let (stream, peer) = listener.accept().await.context("accept TCP")?;
                 Ok(AcceptedConnection {
                     stream,
-                    peer: peer.to_string(),
+                    peer,
                     initial_bytes: Vec::new(),
                 })
             }
@@ -1810,7 +1865,7 @@ impl IngressListener {
                 let (stream, initial_bytes) = recv_fd_over_uds(sock).await?;
                 let peer = stream
                     .peer_addr()
-                    .map_or_else(|e| format!("<unknown: {e}>"), |p| p.to_string());
+                    .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
                 Ok(AcceptedConnection {
                     stream,
                     peer,
@@ -1905,7 +1960,9 @@ async fn mainloop(
                 continue;
             }
         };
-        ACCEPTS.inc();
+        ACCEPTS
+            .with_label_values(&[Protocol::of(conn.peer).label()])
+            .inc();
         let AcceptedConnection {
             stream,
             peer,
@@ -2398,8 +2455,16 @@ mod tests {
             let sender = UnixDatagram::unbound()?;
             sender.connect(&path)?;
             let task = tokio::spawn(async move {
-                let (stream, plaintext) =
-                    tls_handshake(server, hello, server_config, "<default>").await?;
+                let (stream, plaintext) = tls_handshake(
+                    server,
+                    hello,
+                    server_config,
+                    RouteLabels {
+                        pattern: "<default>",
+                        protocol: Protocol::Ipv4,
+                    },
+                )
+                .await?;
                 assert!(
                     plaintext.is_empty(),
                     "application data must stay on the socket"
@@ -2565,7 +2630,15 @@ mod tests {
             // ClientHello is already buffered and must reach certificate lookup.
             let result = tokio::time::timeout(
                 MAX_TEST_CONNECTION_TIME,
-                tls_handshake(server, initial, Arc::new(server_config), "<default>"),
+                tls_handshake(
+                    server,
+                    initial,
+                    Arc::new(server_config),
+                    RouteLabels {
+                        pattern: "<default>",
+                        protocol: Protocol::Ipv4,
+                    },
+                ),
             )
             .await
             .context("frontend TLS stalled despite a complete pre-read ClientHello")?;
@@ -2681,7 +2754,15 @@ default: < backend: < null: <> > >
             .unwrap()
             .get_metric()
             .iter()
-            .map(|metric| metric.get_label()[0].value().to_owned())
+            .map(|metric| {
+                metric
+                    .get_label()
+                    .iter()
+                    .find(|label| label.name() == "sni")
+                    .unwrap()
+                    .value()
+                    .to_owned()
+            })
             .collect();
         assert!(labels.iter().any(|l| l == "www.oversized.example"));
         assert!(labels.iter().any(|l| l == "<other>"));

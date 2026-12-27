@@ -28,6 +28,18 @@ rotated files at the same paths. Each successful reload triggers an immediate
 push if enabled. Remove the `prometheus` block and reload to stop future pushes.
 An in-flight push can finish before the change takes effect.
 
+## Downstream address family
+
+The TCP, HTTP/3 and blocked connection metrics below use
+`downstream_protocol="ipv4"` or `downstream_protocol="ipv6"` for the client
+address family. IPv4-mapped IPv6 addresses count as IPv4. HTTP/3 traffic
+from the backend uses the associated client path's family, regardless of
+the backend address. `quic_errors_total` stays unsplit because a receive
+error can occur before the client address is known.
+
+Use `sum without (downstream_protocol) (rate(tcp_accept[5m]))` to combine
+both families. The SNI name budgets are shared across address families.
+
 ## Blocked connections
 
 Both routers export `blocked_total{regex,reason}`. The `regex` label is the
