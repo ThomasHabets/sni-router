@@ -377,6 +377,8 @@ fn load_tls(
     pb: Option<&protos::backend::Tls>,
     allow_keylogging: bool,
 ) -> Result<Option<Arc<rustls::ServerConfig>>> {
+    use protos::backend::tls::resumption::Mode;
+
     let Some(pb) = pb else {
         return Ok(None);
     };
@@ -384,6 +386,25 @@ fn load_tls(
         bail!(
             "frontend TLS max_early_data_size must be at most {MAX_FRONTEND_EARLY_DATA_SIZE} bytes"
         );
+    }
+    let mode = pb
+        .resumption
+        .as_ref()
+        .map(|resumption| {
+            resumption
+                .mode
+                .as_ref()
+                .context("missing frontend TLS resumption mode")
+        })
+        .transpose()?;
+    match mode {
+        Some(Mode::GeneratedTickets(_)) if pb.max_early_data_size != 0 => {
+            bail!("frontend TLS generated_tickets cannot be combined with early data");
+        }
+        Some(Mode::Stateful(stateful)) if stateful.cache_entries == 0 => {
+            bail!("frontend TLS stateful resumption requires positive cache_entries");
+        }
+        _ => {}
     }
     let certs = load_certs(&pb.cert_file)?;
     let key = load_private_key(&pb.key_file)?;
@@ -404,6 +425,19 @@ fn load_tls(
             cfg.with_client_cert_verifier(verifier)
         }
         .with_single_cert(certs, key)?;
+        match mode {
+            Some(Mode::Stateful(stateful)) => {
+                cfg.session_storage = rustls::server::ServerSessionMemoryCache::new(
+                    usize::try_from(stateful.cache_entries)?,
+                );
+            }
+            Some(Mode::GeneratedTickets(_)) => {
+                cfg.ticketer = rustls::crypto::aws_lc_rs::Ticketer::new()
+                    .context("creating frontend TLS ticketer")?;
+                cfg.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+            }
+            None => {}
+        }
         cfg.max_early_data_size = pb.max_early_data_size;
         cfg.enable_secret_extraction = true;
         // Enable key log file to file named from env SSLKEYLOGFILE.

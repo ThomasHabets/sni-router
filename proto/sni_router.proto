@@ -74,6 +74,21 @@ message Backend {
 
                 // Maximum TLS 1.3 early data in bytes. Zero disables it.
                 uint32 max_early_data_size = 4;
+
+                message Resumption {
+                        message Stateful {
+                                // Positive maximum number of cached sessions.
+                                uint32 cache_entries = 1;
+                        }
+                        message GeneratedTickets {
+                        }
+                        oneof mode {
+                                Stateful stateful = 1;
+                                GeneratedTickets generated_tickets = 2;
+                        }
+                }
+                // Omit to use the default 256-entry stateful cache.
+                Resumption resumption = 5;
         }
         message BackendTls {
                 // Optional PEM client certificate chain, leaf first.
