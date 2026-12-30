@@ -71,6 +71,9 @@ message Backend {
 
                 // If set, require clients to present a cert signed by this CA.
                 string mtls_ca = 3;
+
+                // Maximum TLS 1.3 early data in bytes. Zero disables it.
+                uint32 max_early_data_size = 4;
         }
         message BackendTls {
                 // Optional PEM client certificate chain, leaf first.

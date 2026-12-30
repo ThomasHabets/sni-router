@@ -369,6 +369,8 @@ fn load_backend_tls(
     Ok(Arc::new(cfg))
 }
 
+const MAX_FRONTEND_EARLY_DATA_SIZE: u32 = 16 * 1024;
+
 /// Load TLS data from files as specified in the proto part.
 #[allow(clippy::unnecessary_wraps)]
 fn load_tls(
@@ -378,6 +380,11 @@ fn load_tls(
     let Some(pb) = pb else {
         return Ok(None);
     };
+    if pb.max_early_data_size > MAX_FRONTEND_EARLY_DATA_SIZE {
+        bail!(
+            "frontend TLS max_early_data_size must be at most {MAX_FRONTEND_EARLY_DATA_SIZE} bytes"
+        );
+    }
     let certs = load_certs(&pb.cert_file)?;
     let key = load_private_key(&pb.key_file)?;
     Ok(Some(Arc::new({
@@ -397,6 +404,7 @@ fn load_tls(
             cfg.with_client_cert_verifier(verifier)
         }
         .with_single_cert(certs, key)?;
+        cfg.max_early_data_size = pb.max_early_data_size;
         cfg.enable_secret_extraction = true;
         // Enable key log file to file named from env SSLKEYLOGFILE.
         if allow_keylogging {
@@ -1081,6 +1089,11 @@ fn process_tls_record(
             }
             result => result.context("processing TLS packets")?,
         };
+        if let Some(mut early) = tls.early_data() {
+            early
+                .read_to_end(plaintext)
+                .context("draining accepted TLS early data")?;
+        }
         let count = io.plaintext_bytes_to_read();
         if count > 0 {
             let start = plaintext.len();
@@ -1613,7 +1626,14 @@ fn connect_or_handoff_backend<'a>(
                     );
                 }
                 let (stream, bytes) = if let Some(tls) = frontend_tls {
-                    tls_handshake(stream, bytes, tls.clone(), labels).await?
+                    let (stream, plaintext) =
+                        tls_handshake(stream, bytes, tls.clone(), labels).await?;
+                    if plaintext.len() > UDS_DGRAM_BUF_CAPACITY {
+                        bail!(
+                            "buffered frontend TLS plaintext exceeds the Unix datagram handoff limit"
+                        );
+                    }
+                    (stream, plaintext)
                 } else {
                     (stream, bytes)
                 };
@@ -2513,6 +2533,153 @@ mod tests {
             task.await??;
         }
         Ok(())
+    }
+
+    async fn seed_early_data_ticket(
+        server: Arc<rustls::ServerConfig>,
+        client: Arc<rustls::ClientConfig>,
+    ) -> Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let stream = tokio::net::TcpStream::connect(listener.local_addr()?).await?;
+        let (mut accepted, _) = listener.accept().await?;
+        let connect = async {
+            let mut stream = tokio_rustls::TlsConnector::from(client)
+                .connect("localhost".try_into()?, stream)
+                .await?;
+            // The server sends tickets after receiving Finished.
+            assert_eq!(stream.read(&mut [0]).await?, 0);
+            Ok::<_, anyhow::Error>(())
+        };
+        let accept = async {
+            let (mut tls, _) =
+                frontend_handshake(&mut accepted, Vec::new(), server, Protocol::Ipv4).await?;
+            tls.send_close_notify();
+            flush_frontend_tls(&mut accepted, &mut tls).await?;
+            accepted.shutdown().await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::try_join!(connect, accept)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn frontend_tls_early_data_reaches_proxy_and_handoff_in_order() -> Result<()> {
+        use std::io::Write;
+        for (handoff, enabled, fail_handshake) in [
+            (false, true, false),
+            (true, true, false),
+            (false, false, false),
+            (false, true, true),
+            (true, true, true),
+        ] {
+            tokio::time::timeout(MAX_TEST_CONNECTION_TIME, async {
+                let (mut server, mut client) = test_tls_configs(&rustls::version::TLS13)?;
+                Arc::get_mut(&mut server).unwrap().max_early_data_size =
+                    MAX_FRONTEND_EARLY_DATA_SIZE;
+                Arc::get_mut(&mut client).unwrap().enable_early_data = true;
+                seed_early_data_ticket(server.clone(), client.clone()).await?;
+                if !enabled {
+                    Arc::get_mut(&mut server).unwrap().max_early_data_size = 0;
+                }
+
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+                let mut stream = tokio::net::TcpStream::connect(listener.local_addr()?).await?;
+                let (accepted, _) = listener.accept().await?;
+                let directory = tempfile::tempdir()?;
+                let path = directory.path().join("early.sock");
+                let receiver = UnixDatagram::bind(&path)?;
+                let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+                let backend = if handoff {
+                    Backend::Pass {
+                        path,
+                        frontend_tls: Some(server),
+                        sorry: None,
+                    }
+                } else {
+                    Backend::Proxy {
+                        addr: upstream.local_addr()?.to_string(),
+                        proxy_header: false,
+                        frontend_tls: Some(server),
+                        backend_tls: None,
+                        sorry: None,
+                    }
+                };
+                let mut config = make_config("default: < backend: < null: <> > >")?;
+                config.default.backend = backend;
+                let drive = async {
+                    let mut tls = rustls::ClientConnection::new(client, "localhost".try_into()?)?;
+                    let mut early = tls.early_data().context("missing early data ticket")?;
+                    early.write_all(b"early")?;
+                    let mut flight = Vec::new();
+                    while tls.wants_write() {
+                        tls.write_tls(&mut flight)?;
+                    }
+                    stream.write_all(&flight).await?;
+                    if fail_handshake {
+                        stream.shutdown().await?;
+                        if !handoff {
+                            let (mut backend, _) = upstream.accept().await?;
+                            assert_eq!(backend.read(&mut [0]).await?, 0);
+                        }
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                    read_server_handshake(&mut tls, &mut stream).await?;
+                    assert_eq!(tls.is_early_data_accepted(), enabled);
+                    tls.writer().write_all(b"later")?;
+                    flight.clear();
+                    while tls.wants_write() {
+                        tls.write_tls(&mut flight)?;
+                    }
+                    stream.write_all(&flight).await?;
+                    let expected: &[u8] = if enabled { b"earlylater" } else { b"later" };
+                    if handoff {
+                        let (mut backend, initial) = recv_fd_over_uds(&receiver).await?;
+                        assert_eq!(initial, b"early");
+                        let mut later = [0; 5];
+                        backend.read_exact(&mut later).await?;
+                        assert_eq!(&later, b"later");
+                        stream.shutdown().await?;
+                        assert_eq!(backend.read(&mut [0]).await?, 0);
+                    } else {
+                        let (mut backend, _) = upstream.accept().await?;
+                        let mut bytes = vec![0; expected.len()];
+                        backend.read_exact(&mut bytes).await?;
+                        assert_eq!(bytes, expected);
+                        stream.shutdown().await?;
+                        assert_eq!(backend.read(&mut [0]).await?, 0);
+                        backend.shutdown().await?;
+                    }
+                    Ok(())
+                };
+                let (result, client_result) =
+                    tokio::join!(handle_conn(0, accepted, Vec::new(), &config), drive);
+                if fail_handshake {
+                    assert!(result.is_err());
+                    if handoff {
+                        assert_eq!(
+                            receiver.try_recv(&mut [0]).unwrap_err().kind(),
+                            std::io::ErrorKind::WouldBlock
+                        );
+                    }
+                } else {
+                    result?;
+                }
+                client_result?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await??;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn frontend_tls_rejects_an_oversized_early_data_limit() {
+        let settings = protos::backend::Tls {
+            max_early_data_size: MAX_FRONTEND_EARLY_DATA_SIZE + 1,
+            ..Default::default()
+        };
+        let error = load_tls(Some(&settings), false).unwrap_err();
+        assert!(error.to_string().contains("max_early_data_size"));
     }
 
     #[test]

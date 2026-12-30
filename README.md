@@ -212,6 +212,13 @@ socket off over a UNIX domain socket, the backend doesn't have to deal with TLS.
 This thanks to kTLS, having the kernel do the TLS leaving user space to work in
 plain text.
 
+Set `max_early_data_size` inside `frontend_tls` to accept early data on
+eligible resumed TLS 1.3 sessions. The value is in bytes, up to 16384.
+Omitting it or setting it to zero disables early data. The router forwards
+accepted bytes after the handshake and kTLS setup succeed, before subsequent
+application data. Enable this only for backends that can safely handle
+replayed requests.
+
 If using kTLS, if the peer initiates TLS 1.3 Key Update, the connection will
 fail with `EKEYEXPIRED`. Since the handed-to process doesn't have access to the
 previous key material, it is unable to handle a key update. See [kernel
