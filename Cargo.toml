@@ -1,6 +1,6 @@
 [package]
 name = "sni-router"
-version = "0.2.16"
+version = "0.2.17"
 default-run = "sni-router"
 edition = "2024"
 license = "MIT"
