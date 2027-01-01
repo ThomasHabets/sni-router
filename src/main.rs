@@ -1681,6 +1681,14 @@ fn connect_or_handoff_backend<'a>(
                 backend_tls,
                 sorry,
             } => {
+                let (stream, bytes, frontend_tls) = match (sorry, frontend_tls) {
+                    (None, Some(tls)) => {
+                        let (stream, bytes) =
+                            tls_handshake(stream, bytes, tls.clone(), labels).await?;
+                        (stream, bytes, None)
+                    }
+                    _ => (stream, bytes, frontend_tls.clone()),
+                };
                 let conn = match connect_for_proxy(id, addr, backend_tls.clone()).await {
                     Ok(c) => c,
                     Err(e) => {
@@ -1698,7 +1706,7 @@ fn connect_or_handoff_backend<'a>(
                     bytes,
                     conn,
                     proxy_header: *proxy_header,
-                    frontend_tls: frontend_tls.clone(),
+                    frontend_tls,
                 })
             }
         }
@@ -2651,10 +2659,6 @@ mod tests {
                     stream.write_all(&flight).await?;
                     if fail_handshake {
                         stream.shutdown().await?;
-                        if !handoff {
-                            let (mut backend, _) = upstream.accept().await?;
-                            assert_eq!(backend.read(&mut [0]).await?, 0);
-                        }
                         return Ok::<_, anyhow::Error>(());
                     }
                     read_server_handshake(&mut tls, &mut stream).await?;
@@ -2694,6 +2698,12 @@ mod tests {
                             receiver.try_recv(&mut [0]).unwrap_err().kind(),
                             std::io::ErrorKind::WouldBlock
                         );
+                    } else {
+                        std::future::poll_fn(|cx| {
+                            assert!(upstream.poll_accept(cx).is_pending());
+                            std::task::Poll::Ready(())
+                        })
+                        .await;
                     }
                 } else {
                     result?;
